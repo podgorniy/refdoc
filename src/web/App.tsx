@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { RefdocIndex, RenderedDocPayload } from '../core/types.js';
-import { fetchDoc, fetchIndex, isStaticMode, subscribeEvents } from './api.js';
+import {
+  fetchDoc,
+  fetchIndex,
+  isStaticMode,
+  NavigateEventPayload,
+  subscribeEvents,
+} from './api.js';
 import { Sidebar } from './components/Sidebar.js';
 import { DocReader } from './components/DocReader.js';
 import { HoverLayer, HoverPopoverStack } from './components/HoverPopoverStack.js';
@@ -11,16 +17,25 @@ import { CommandPalette } from './components/CommandPalette.js';
 
 type CenterMode = 'doc' | 'matrix' | 'diagnostics' | 'graph';
 
-function readInitialHash(): { doc?: string; anchor?: string; mode?: CenterMode; focus?: string } {
+function readInitialHash(): {
+  doc?: string;
+  anchor?: string;
+  mode?: CenterMode;
+  focus?: string;
+  pins: string[];
+} {
   const raw = window.location.hash.replace(/^#/, '');
-  if (!raw) return {};
+  if (!raw) return { pins: [] };
   const params = new URLSearchParams(raw);
   const mode = params.get('mode') as CenterMode | null;
+  const rawPins = params.getAll('pin').flatMap((v) => v.split(','));
+  const pins = rawPins.map((s) => s.trim()).filter(Boolean);
   return {
     doc: params.get('doc') ?? undefined,
     anchor: params.get('anchor') ?? undefined,
     mode: mode && ['doc', 'matrix', 'diagnostics', 'graph'].includes(mode) ? mode : undefined,
     focus: params.get('focus') ?? undefined,
+    pins,
   };
 }
 
@@ -51,8 +66,15 @@ export function App() {
   const [docPayload, setDocPayload] = useState<RenderedDocPayload | null>(null);
   const [docLoading, setDocLoading] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
-  const [scrollAnchor, setScrollAnchor] = useState<string | null>(null);
+  const [scrollAnchor, setScrollAnchor] = useState<{ anchor: string; nonce: number } | null>(null);
   const [highlightedEntityKey, setHighlightedEntityKey] = useState<string | null>(null);
+  const scrollNonceRef = useRef(0);
+  const indexRef = useRef<RefdocIndex | null>(null);
+
+  const requestScroll = useCallback((anchor: string) => {
+    scrollNonceRef.current += 1;
+    setScrollAnchor({ anchor, nonce: scrollNonceRef.current });
+  }, []);
 
   const [matrixCategoryId, setMatrixCategoryId] = useState<string>('all');
   const [graphFocusKey, setGraphFocusKey] = useState<string>('');
@@ -85,48 +107,114 @@ export function App() {
     localStorage.setItem('refdoc-theme', theme);
   }, [theme]);
 
-  // Load index initially and subscribe to SSE live updates
-  const loadIndexData = useCallback(async (isReload = false) => {
-    try {
-      const idx = await fetchIndex();
-      setIndex(idx);
-      setIndexError(null);
-      document.title = `${idx.title} — refdoc`;
-      if (isReload) {
-        docCacheRef.current.clear();
+  // Apply a navigation payload (used for both initial hash and live CLI remote navigation)
+  const applyNavigation = useCallback(
+    (payload: NavigateEventPayload, idx: RefdocIndex) => {
+      setHoverLayers([]);
+      setCenterMode(payload.mode);
+
+      if (payload.docPath && idx.docs[payload.docPath]) {
+        setActiveDocPath(payload.docPath);
+        requestScroll(payload.anchorId ?? 'top');
+      } else if (payload.anchorId) {
+        requestScroll(payload.anchorId);
       }
 
-      if (!isReload) {
-        const init = readInitialHash();
-        if (init.mode) setCenterMode(init.mode);
-        if (init.focus && idx.entities[init.focus]) {
-          setGraphFocusKey(init.focus);
-        }
-        const startDoc =
-          (init.doc && idx.docs[init.doc] ? init.doc : null) ??
-          idx.docOrder.find((p) => /readme|model|features|index/i.test(p)) ??
-          idx.docOrder[0] ??
-          '';
-        if (startDoc) {
-          setActiveDocPath(startDoc);
-          if (init.anchor) setScrollAnchor(init.anchor);
-        }
+      if (payload.focusKey && idx.entities[payload.focusKey]) {
+        setGraphFocusKey(payload.focusKey);
+      } else if (payload.mode === 'graph' && payload.pinKeys[0] && idx.entities[payload.pinKeys[0]]) {
+        setGraphFocusKey(payload.pinKeys[0]);
       }
-    } catch (err) {
-      setIndexError(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
+
+      const validPins = payload.pinKeys.filter((k) => Boolean(idx.entities[k]));
+      if (validPins.length > 0) {
+        setShowRight(true);
+        setRightTab('refs');
+        setOpenCards((prev) => {
+          let next = [...prev];
+          // Insert in reverse order so pinKeys[0] lands on top
+          for (let i = validPins.length - 1; i >= 0; i--) {
+            const key = validPins[i];
+            const existingIdx = next.findIndex((c) => c.entityKey === key);
+            if (existingIdx >= 0) {
+              const existing = next.splice(existingIdx, 1)[0];
+              next.unshift({ ...existing, collapsed: false, pinned: true });
+            } else {
+              next.unshift({ entityKey: key, pinned: true, collapsed: false });
+            }
+          }
+          return next;
+        });
+        setTrail((prev) => {
+          const next = [...prev];
+          for (const k of validPins) {
+            if (next[next.length - 1] !== k) next.push(k);
+          }
+          return next.slice(-16);
+        });
+      }
+
+      try {
+        window.focus();
+      } catch {
+        // ignore focus restriction
+      }
+    },
+    [requestScroll],
+  );
+
+  // Load index initially and subscribe to SSE live updates
+  const loadIndexData = useCallback(
+    async (isReload = false) => {
+      try {
+        const idx = await fetchIndex();
+        indexRef.current = idx;
+        setIndex(idx);
+        setIndexError(null);
+        document.title = `${idx.title} — refdoc`;
+        if (isReload) {
+          docCacheRef.current.clear();
+        }
+
+        if (!isReload) {
+          const init = readInitialHash();
+          const startDoc =
+            (init.doc && idx.docs[init.doc] ? init.doc : null) ??
+            idx.docOrder.find((p) => /readme|model|features|index/i.test(p)) ??
+            idx.docOrder[0] ??
+            '';
+
+          applyNavigation(
+            {
+              mode: init.mode ?? 'doc',
+              docPath: startDoc || undefined,
+              anchorId: init.anchor,
+              pinKeys: init.pins,
+              focusKey: init.focus,
+            },
+            idx,
+          );
+        }
+      } catch (err) {
+        setIndexError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [applyNavigation],
+  );
 
   useEffect(() => {
     loadIndexData(false);
-    const unsub = subscribeEvents(
-      () => {
-        loadIndexData(true);
+    const unsub = subscribeEvents({
+      onReindexed: () => loadIndexData(true),
+      onNavigate: (payload) => {
+        if (indexRef.current) {
+          applyNavigation(payload, indexRef.current);
+        }
       },
-      () => setLiveConnected(true),
-    );
+      onConnected: () => setLiveConnected(true),
+    });
     return unsub;
-  }, [loadIndexData]);
+  }, [loadIndexData, applyNavigation]);
 
   // Fetch active document whenever activeDocPath or index.generatedAt changes
   useEffect(() => {
@@ -254,9 +342,9 @@ export function App() {
   const navigateToDoc = useCallback((docPath: string, anchorId?: string) => {
     setCenterMode('doc');
     setActiveDocPath(docPath);
-    setScrollAnchor(anchorId ?? 'top');
+    requestScroll(anchorId ?? 'top');
     closeAllHovers();
-  }, [closeAllHovers]);
+  }, [closeAllHovers, requestScroll]);
 
   const inspectEntity = useCallback(
     (entityKey: string, opts?: { pin?: boolean; fromKey?: string; jumpToDef?: boolean }) => {

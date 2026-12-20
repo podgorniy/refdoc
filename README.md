@@ -41,6 +41,17 @@ npx github:podgorniy/refdoc ./docs ./backstage
 # Index one or more paths and start the local web UI (with live reload)
 refdoc [paths...] [--port 4173] [--no-open] [--no-watch] [--config refdoc.config.json]
 
+# Launch directly to a specific document, ID (definition + pinned card), or view
+refdoc ./docs ./backstage --doc docs/features.md
+refdoc ./docs ./backstage --id F-32.9
+refdoc ./docs ./backstage --id F-38 --id "[derivation]"
+refdoc ./docs ./backstage --id M3 --view graph
+
+# When a refdoc server is already running, navigate its open browser UI live
+refdoc --id F-32.9
+refdoc --id M3 --view graph
+refdoc --doc docs/model.md
+
 # Print a CLI summary of autodetected ID categories, counts, and diagnostics
 refdoc inspect [paths...] [--json]
 

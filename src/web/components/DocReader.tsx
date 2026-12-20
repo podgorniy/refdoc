@@ -6,7 +6,7 @@ interface DocReaderProps {
   docPayload: RenderedDocPayload | null;
   loading: boolean;
   error: string | null;
-  scrollTargetAnchor?: string | null;
+  scrollTargetAnchor?: { anchor: string; nonce: number } | null;
   onAnchorScrolled(): void;
   highlightedEntityKey?: string | null;
   onClearHighlight(): void;
@@ -40,16 +40,17 @@ export function DocReader({
     if (!scrollTargetAnchor || !docPayload || showRaw) return;
     const container = contentRef.current;
     if (!container) return;
+    const anchor = scrollTargetAnchor.anchor;
 
     const timer = setTimeout(() => {
-      if (scrollTargetAnchor === 'top') {
+      if (anchor === 'top') {
         container.closest('.center-pane')?.scrollTo({ top: 0, behavior: 'smooth' });
         onAnchorScrolled();
         return;
       }
       const el =
-        container.querySelector(`[id="${CSS.escape(scrollTargetAnchor)}"]`) ??
-        document.getElementById(scrollTargetAnchor);
+        container.querySelector(`[id="${CSS.escape(anchor)}"]`) ??
+        document.getElementById(anchor);
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
         el.classList.remove('refdef-flash');
@@ -60,7 +61,7 @@ export function DocReader({
     }, 50);
 
     return () => clearTimeout(timer);
-  }, [scrollTargetAnchor, docPayload?.path, showRaw]);
+  }, [scrollTargetAnchor?.anchor, scrollTargetAnchor?.nonce, docPayload?.path, showRaw]);
 
   // Highlight all occurrences of highlightedEntityKey inside the rendered doc
   useEffect(() => {

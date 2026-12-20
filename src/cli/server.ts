@@ -1,12 +1,20 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildIndex } from '../core/indexer.js';
+import {
+  buildNavigationHash,
+  NavigationRequest,
+  NavigationTarget,
+  resolveNavigationTarget,
+} from '../core/navigate.js';
 import { BuildIndexResult, ResolvedRefdocConfig } from '../core/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const INSTANCE_REGISTRY_PATH = path.join(os.tmpdir(), 'refdoc-instances.json');
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -24,13 +32,36 @@ export interface ServeOptions {
   open: boolean;
   watch: boolean;
   webDir?: string;
+  initialNav?: NavigationRequest;
+  /** Disable registering in the shared temp instance registry (useful in isolated tests). */
+  registerInstance?: boolean;
 }
 
 export interface RunningServer {
   url: string;
+  openUrl: string;
   port: number;
   close(): Promise<void>;
   getBuildResult(): BuildIndexResult;
+  navigate(req: NavigationRequest): { target: NavigationTarget; clientsNotified: number };
+}
+
+export interface RegisteredInstance {
+  pid: number;
+  url: string;
+  host: string;
+  port: number;
+  roots: string[];
+  startedAt: string;
+}
+
+export interface HealthPayload {
+  ok: true;
+  app: 'refdoc';
+  pid: number;
+  url: string;
+  roots: string[];
+  clients: number;
 }
 
 export function resolveWebDir(): string {
@@ -49,7 +80,7 @@ export function resolveWebDir(): string {
   );
 }
 
-function openBrowser(url: string): void {
+export function openBrowser(url: string): void {
   const platform = process.platform;
   try {
     if (platform === 'darwin') {
@@ -64,6 +95,152 @@ function openBrowser(url: string): void {
   }
 }
 
+function readRegistry(): RegisteredInstance[] {
+  try {
+    if (!fs.existsSync(INSTANCE_REGISTRY_PATH)) return [];
+    const parsed = JSON.parse(fs.readFileSync(INSTANCE_REGISTRY_PATH, 'utf8'));
+    return Array.isArray(parsed) ? (parsed as RegisteredInstance[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeRegistry(entries: RegisteredInstance[]): void {
+  try {
+    fs.writeFileSync(INSTANCE_REGISTRY_PATH, JSON.stringify(entries, null, 2), 'utf8');
+  } catch {
+    // Best-effort registry persistence
+  }
+}
+
+function registerInstanceEntry(entry: RegisteredInstance): void {
+  const existing = readRegistry().filter((e) => e.url !== entry.url && e.pid !== entry.pid);
+  existing.push(entry);
+  writeRegistry(existing);
+}
+
+function unregisterInstanceEntry(url: string): void {
+  const existing = readRegistry();
+  const next = existing.filter((e) => e.url !== url);
+  if (next.length !== existing.length) {
+    writeRegistry(next);
+  }
+}
+
+function rootsCoveredBy(requestedRoots: string[], serverRoots: string[]): boolean {
+  if (requestedRoots.length === 0) return true;
+  const normServer = serverRoots.map((r) => path.resolve(r));
+  return requestedRoots.every((req) => {
+    const normReq = path.resolve(req);
+    return normServer.some(
+      (srv) => normReq === srv || normReq.startsWith(srv + path.sep),
+    );
+  });
+}
+
+async function probeHealth(url: string): Promise<HealthPayload | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 450);
+  try {
+    const res = await fetch(`${url}/api/health`, { signal: controller.signal });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Partial<HealthPayload>;
+    if (data && data.ok === true && data.app === 'refdoc') {
+      return data as HealthPayload;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Find an already-running refdoc instance matching the requested roots (or any live
+ * instance if no explicit roots were specified).
+ */
+export async function findRunningInstance(opts: {
+  host: string;
+  port: number;
+  explicitPaths: string[];
+  cwd?: string;
+}): Promise<HealthPayload | null> {
+  const cwd = opts.cwd ?? process.cwd();
+  const resolvedReqRoots = opts.explicitPaths.map((p) => path.resolve(cwd, p));
+
+  // 1. Check the requested/default port directly first
+  const directUrl = `http://${opts.host}:${opts.port}`;
+  const directHealth = await probeHealth(directUrl);
+  if (directHealth && rootsCoveredBy(resolvedReqRoots, directHealth.roots)) {
+    return directHealth;
+  }
+
+  // 2. Check registered live instances (most recent first) and prune stale ones
+  const entries = readRegistry();
+  if (entries.length === 0) return null;
+
+  const liveEntries: RegisteredInstance[] = [];
+  let matched: HealthPayload | null = null;
+
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    const health = await probeHealth(entry.url);
+    if (!health) continue;
+    liveEntries.unshift(entry);
+    if (!matched && rootsCoveredBy(resolvedReqRoots, health.roots)) {
+      matched = health;
+    }
+  }
+
+  if (liveEntries.length !== entries.length) {
+    writeRegistry(liveEntries);
+  }
+
+  return matched;
+}
+
+export async function sendRemoteNavigate(
+  baseUrl: string,
+  req: NavigationRequest,
+): Promise<{
+  ok: boolean;
+  clientsNotified: number;
+  target: NavigationTarget;
+  openUrl: string;
+  error?: string;
+}> {
+  const res = await fetch(`${baseUrl}/api/navigate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  const data = (await res.json()) as {
+    ok: boolean;
+    clientsNotified: number;
+    target: NavigationTarget;
+    openUrl: string;
+    error?: string;
+  };
+  return data;
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(text ? JSON.parse(text) : {});
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
 export async function startServer(
   config: ResolvedRefdocConfig,
   opts: ServeOptions,
@@ -71,6 +248,7 @@ export async function startServer(
   const webDir = opts.webDir ?? resolveWebDir();
   let current = buildIndex(config);
   const sseClients = new Set<http.ServerResponse>();
+  let boundUrl = '';
 
   const broadcast = (payload: Record<string, unknown>) => {
     const data = `data: ${JSON.stringify(payload)}\n\n`;
@@ -81,6 +259,21 @@ export async function startServer(
         sseClients.delete(res);
       }
     }
+  };
+
+  const triggerNavigate = (
+    navReq: NavigationRequest,
+  ): { target: NavigationTarget; clientsNotified: number } => {
+    const target = resolveNavigationTarget(current.index, navReq);
+    broadcast({
+      type: 'navigate',
+      mode: target.mode,
+      docPath: target.docPath,
+      anchorId: target.anchorId,
+      pinKeys: target.pinKeys,
+      focusKey: target.focusKey,
+    });
+    return { target, clientsNotified: sseClients.size };
   };
 
   // Watch roots for changes if enabled
@@ -115,7 +308,6 @@ export async function startServer(
         });
         watchers.push(w);
       } catch {
-        // Fallback: some Linux filesystems don't support recursive fs.watch
         try {
           const w = fs.watch(root, () => scheduleRebuild());
           watchers.push(w);
@@ -129,6 +321,54 @@ export async function startServer(
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     const pathname = reqUrl.pathname;
+
+    if (pathname === '/api/health') {
+      const payload: HealthPayload = {
+        ok: true,
+        app: 'refdoc',
+        pid: process.pid,
+        url: boundUrl,
+        roots: config.roots,
+        clients: sseClients.size,
+      };
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      });
+      res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (pathname === '/api/navigate' && req.method === 'POST') {
+      readJsonBody(req)
+        .then((body) => {
+          const navReq = (body ?? {}) as NavigationRequest;
+          const { target, clientsNotified } = triggerNavigate(navReq);
+          const hash = buildNavigationHash(target);
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-cache',
+          });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              clientsNotified,
+              target,
+              openUrl: `${boundUrl}/${hash}`,
+            }),
+          );
+        })
+        .catch((err) => {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        });
+      return;
+    }
 
     if (pathname === '/api/index') {
       const body = JSON.stringify(current.index);
@@ -225,16 +465,44 @@ export async function startServer(
     tryListen();
   });
 
-  const url = `http://${opts.host}:${boundPort}`;
+  boundUrl = `http://${opts.host}:${boundPort}`;
+
+  let initialHash = '';
+  if (opts.initialNav && (opts.initialNav.doc || opts.initialNav.ids?.length || opts.initialNav.view)) {
+    const initialTarget = resolveNavigationTarget(current.index, opts.initialNav);
+    for (const w of initialTarget.warnings) {
+      console.warn(`  [refdoc] Warning: ${w}`);
+    }
+    initialHash = buildNavigationHash(initialTarget);
+  }
+
+  const openUrl = initialHash ? `${boundUrl}/${initialHash}` : boundUrl;
+
+  if (opts.registerInstance !== false) {
+    registerInstanceEntry({
+      pid: process.pid,
+      url: boundUrl,
+      host: opts.host,
+      port: boundPort,
+      roots: config.roots,
+      startedAt: new Date().toISOString(),
+    });
+  }
+
   if (opts.open) {
-    openBrowser(url);
+    openBrowser(openUrl);
   }
 
   return {
-    url,
+    url: boundUrl,
+    openUrl,
     port: boundPort,
     getBuildResult: () => current,
+    navigate: triggerNavigate,
     close: async () => {
+      if (opts.registerInstance !== false) {
+        unregisterInstanceEntry(boundUrl);
+      }
       if (rebuildTimer) clearTimeout(rebuildTimer);
       for (const w of watchers) w.close();
       for (const res of sseClients) res.end();

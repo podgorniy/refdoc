@@ -1950,13 +1950,126 @@ ${doc.summary}` : `**${doc.title}**`,
   };
 }
 
+// src/core/navigate.ts
+function normalizeViewMode(view) {
+  if (!view) return void 0;
+  const v = view.trim().toLowerCase();
+  if (v === "reader" || v === "doc" || v === "docs") return "doc";
+  if (v === "categories" || v === "category" || v === "matrix") return "matrix";
+  if (v === "graph" || v === "ego") return "graph";
+  if (v === "diagnostics" || v === "diag" || v === "health") return "diagnostics";
+  throw new Error(
+    `Invalid --view value "${view}". Expected one of: reader, categories, graph, diagnostics.`
+  );
+}
+function resolveDocPath(index, query) {
+  const clean = query.replace(/\\/g, "/").replace(/^\.\//, "").trim();
+  if (!clean) return void 0;
+  if (index.docs[clean]) return clean;
+  const low = clean.toLowerCase();
+  const exactCi = index.docOrder.find((p) => p.toLowerCase() === low);
+  if (exactCi) return exactCi;
+  const suffixMatches = index.docOrder.filter(
+    (p) => p.toLowerCase().endsWith("/" + low) || p.toLowerCase() === low
+  );
+  if (suffixMatches.length === 1) return suffixMatches[0];
+  const withMd = low.endsWith(".md") ? low : `${low}.md`;
+  const baseMatches = index.docOrder.filter((p) => {
+    const base = p.split("/").pop()?.toLowerCase() ?? "";
+    return base === low || base === withMd;
+  });
+  if (baseMatches.length === 1) return baseMatches[0];
+  return suffixMatches[0] ?? baseMatches[0];
+}
+function resolveEntity(index, query) {
+  const clean = query.trim();
+  if (!clean) return void 0;
+  if (index.entities[clean]) return index.entities[clean];
+  if (!clean.startsWith("[") && index.entities[`[${clean}]`]) {
+    return index.entities[`[${clean}]`];
+  }
+  const low = clean.toLowerCase();
+  const bracketLow = `[${low}]`;
+  const allEnts = Object.values(index.entities);
+  const globalMatch = allEnts.find(
+    (e) => e.scope === "global" && (e.key.toLowerCase() === low || e.displayId.toLowerCase() === low || e.displayId.toLowerCase() === bracketLow)
+  );
+  if (globalMatch) return globalMatch;
+  const localMatch = allEnts.find(
+    (e) => e.scope === "local" && e.displayId.toLowerCase() === low
+  );
+  return localMatch;
+}
+function resolveNavigationTarget(index, req) {
+  const warnings = [];
+  const requestedMode = normalizeViewMode(req.view);
+  const pinKeys = [];
+  const resolvedEntities = [];
+  for (const rawId of req.ids ?? []) {
+    const ent = resolveEntity(index, rawId);
+    if (ent) {
+      if (!pinKeys.includes(ent.key)) {
+        pinKeys.push(ent.key);
+        resolvedEntities.push(ent);
+      }
+    } else {
+      warnings.push(`ID not found in index: "${rawId}"`);
+    }
+  }
+  let docPath;
+  let anchorId;
+  if (req.doc) {
+    const matchedDoc = resolveDocPath(index, req.doc);
+    if (matchedDoc) {
+      docPath = matchedDoc;
+    } else {
+      warnings.push(`Document not found in index: "${req.doc}"`);
+    }
+  }
+  const primaryEntity = resolvedEntities[0];
+  if (!docPath && primaryEntity) {
+    const primaryDef = primaryEntity.definitions[0];
+    if (primaryDef) {
+      docPath = primaryDef.docPath;
+      anchorId = primaryDef.anchorId;
+    } else if (primaryEntity.references[0]) {
+      docPath = primaryEntity.references[0].docPath;
+    }
+  } else if (docPath && primaryEntity) {
+    const defInDoc = primaryEntity.definitions.find((d) => d.docPath === docPath);
+    if (defInDoc) anchorId = defInDoc.anchorId;
+  }
+  const mode = requestedMode ?? "doc";
+  const focusKey = mode === "graph" ? primaryEntity?.key : void 0;
+  return {
+    mode,
+    docPath,
+    anchorId,
+    pinKeys,
+    focusKey,
+    warnings
+  };
+}
+function buildNavigationHash(target) {
+  const params = new URLSearchParams();
+  if (target.mode && target.mode !== "doc") params.set("mode", target.mode);
+  if (target.docPath) params.set("doc", target.docPath);
+  if (target.anchorId) params.set("anchor", target.anchorId);
+  if (target.focusKey) params.set("focus", target.focusKey);
+  if (target.pinKeys.length > 0) params.set("pin", target.pinKeys.join(","));
+  const qs = params.toString();
+  return qs ? `#${qs}` : "";
+}
+
 // src/cli/server.ts
 import http from "node:http";
 import fs3 from "node:fs";
+import os from "node:os";
 import path4 from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 var __dirname = path4.dirname(fileURLToPath(import.meta.url));
+var INSTANCE_REGISTRY_PATH = path4.join(os.tmpdir(), "refdoc-instances.json");
 var MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
@@ -1994,10 +2107,115 @@ function openBrowser(url) {
   } catch {
   }
 }
+function readRegistry() {
+  try {
+    if (!fs3.existsSync(INSTANCE_REGISTRY_PATH)) return [];
+    const parsed = JSON.parse(fs3.readFileSync(INSTANCE_REGISTRY_PATH, "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+function writeRegistry(entries) {
+  try {
+    fs3.writeFileSync(INSTANCE_REGISTRY_PATH, JSON.stringify(entries, null, 2), "utf8");
+  } catch {
+  }
+}
+function registerInstanceEntry(entry) {
+  const existing = readRegistry().filter((e) => e.url !== entry.url && e.pid !== entry.pid);
+  existing.push(entry);
+  writeRegistry(existing);
+}
+function unregisterInstanceEntry(url) {
+  const existing = readRegistry();
+  const next = existing.filter((e) => e.url !== url);
+  if (next.length !== existing.length) {
+    writeRegistry(next);
+  }
+}
+function rootsCoveredBy(requestedRoots, serverRoots) {
+  if (requestedRoots.length === 0) return true;
+  const normServer = serverRoots.map((r) => path4.resolve(r));
+  return requestedRoots.every((req) => {
+    const normReq = path4.resolve(req);
+    return normServer.some(
+      (srv) => normReq === srv || normReq.startsWith(srv + path4.sep)
+    );
+  });
+}
+async function probeHealth(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 450);
+  try {
+    const res = await fetch(`${url}/api/health`, { signal: controller.signal });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && data.ok === true && data.app === "refdoc") {
+      return data;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function findRunningInstance(opts) {
+  const cwd = opts.cwd ?? process.cwd();
+  const resolvedReqRoots = opts.explicitPaths.map((p) => path4.resolve(cwd, p));
+  const directUrl = `http://${opts.host}:${opts.port}`;
+  const directHealth = await probeHealth(directUrl);
+  if (directHealth && rootsCoveredBy(resolvedReqRoots, directHealth.roots)) {
+    return directHealth;
+  }
+  const entries = readRegistry();
+  if (entries.length === 0) return null;
+  const liveEntries = [];
+  let matched = null;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    const health = await probeHealth(entry.url);
+    if (!health) continue;
+    liveEntries.unshift(entry);
+    if (!matched && rootsCoveredBy(resolvedReqRoots, health.roots)) {
+      matched = health;
+    }
+  }
+  if (liveEntries.length !== entries.length) {
+    writeRegistry(liveEntries);
+  }
+  return matched;
+}
+async function sendRemoteNavigate(baseUrl, req) {
+  const res = await fetch(`${baseUrl}/api/navigate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req)
+  });
+  const data = await res.json();
+  return data;
+}
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      try {
+        const text = Buffer.concat(chunks).toString("utf8");
+        resolve(text ? JSON.parse(text) : {});
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on("error", reject);
+  });
+}
 async function startServer(config, opts) {
   const webDir = opts.webDir ?? resolveWebDir();
   let current = buildIndex(config);
   const sseClients = /* @__PURE__ */ new Set();
+  let boundUrl = "";
   const broadcast = (payload) => {
     const data = `data: ${JSON.stringify(payload)}
 
@@ -2009,6 +2227,18 @@ async function startServer(config, opts) {
         sseClients.delete(res);
       }
     }
+  };
+  const triggerNavigate = (navReq) => {
+    const target = resolveNavigationTarget(current.index, navReq);
+    broadcast({
+      type: "navigate",
+      mode: target.mode,
+      docPath: target.docPath,
+      anchorId: target.anchorId,
+      pinKeys: target.pinKeys,
+      focusKey: target.focusKey
+    });
+    return { target, clientsNotified: sseClients.size };
   };
   const watchers = [];
   let rebuildTimer = null;
@@ -2050,6 +2280,50 @@ async function startServer(config, opts) {
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const pathname = reqUrl.pathname;
+    if (pathname === "/api/health") {
+      const payload = {
+        ok: true,
+        app: "refdoc",
+        pid: process.pid,
+        url: boundUrl,
+        roots: config.roots,
+        clients: sseClients.size
+      };
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-cache"
+      });
+      res.end(JSON.stringify(payload));
+      return;
+    }
+    if (pathname === "/api/navigate" && req.method === "POST") {
+      readJsonBody(req).then((body) => {
+        const navReq = body ?? {};
+        const { target, clientsNotified } = triggerNavigate(navReq);
+        const hash = buildNavigationHash(target);
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-cache"
+        });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            clientsNotified,
+            target,
+            openUrl: `${boundUrl}/${hash}`
+          })
+        );
+      }).catch((err) => {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          })
+        );
+      });
+      return;
+    }
     if (pathname === "/api/index") {
       const body = JSON.stringify(current.index);
       res.writeHead(200, {
@@ -2135,15 +2409,39 @@ async function startServer(config, opts) {
     };
     tryListen();
   });
-  const url = `http://${opts.host}:${boundPort}`;
+  boundUrl = `http://${opts.host}:${boundPort}`;
+  let initialHash = "";
+  if (opts.initialNav && (opts.initialNav.doc || opts.initialNav.ids?.length || opts.initialNav.view)) {
+    const initialTarget = resolveNavigationTarget(current.index, opts.initialNav);
+    for (const w of initialTarget.warnings) {
+      console.warn(`  [refdoc] Warning: ${w}`);
+    }
+    initialHash = buildNavigationHash(initialTarget);
+  }
+  const openUrl = initialHash ? `${boundUrl}/${initialHash}` : boundUrl;
+  if (opts.registerInstance !== false) {
+    registerInstanceEntry({
+      pid: process.pid,
+      url: boundUrl,
+      host: opts.host,
+      port: boundPort,
+      roots: config.roots,
+      startedAt: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  }
   if (opts.open) {
-    openBrowser(url);
+    openBrowser(openUrl);
   }
   return {
-    url,
+    url: boundUrl,
+    openUrl,
     port: boundPort,
     getBuildResult: () => current,
+    navigate: triggerNavigate,
     close: async () => {
+      if (opts.registerInstance !== false) {
+        unregisterInstanceEntry(boundUrl);
+      }
       if (rebuildTimer) clearTimeout(rebuildTimer);
       for (const w of watchers) w.close();
       for (const res of sseClients) res.end();
@@ -2209,13 +2507,16 @@ var HELP_TEXT = `
 refdoc \u2014 Cross-referenced markdown documentation indexer & web explorer
 
 USAGE
-  refdoc [paths...] [options]              Index docs and start web UI (alias for "serve")
+  refdoc [paths...] [options]              Index docs & start web UI (or navigate running UI)
   refdoc serve [paths...] [options]        Index docs, watch for changes, and serve web UI
   refdoc build [paths...] --out <dir>      Export standalone static web bundle
   refdoc inspect [paths...] [--json]       Print detected ID categories, counts & diagnostics
   refdoc init [paths...]                   Generate a starter refdoc.config.json
 
 OPTIONS
+  -d, --doc <path>         Open a specific document (e.g. docs/features.md or features.md)
+  -i, --id <id>            Jump to an ID's definition & pin it (repeatable: --id F-38 --id "[model]")
+  -V, --view <mode>        Open a specific view: reader | categories | graph | diagnostics
   -p, --port <number>      Server port (default: 4173)
   -H, --host <addr>        Server bind address (default: 127.0.0.1)
   -c, --config <file>      Path to refdoc.config.json
@@ -2230,6 +2531,8 @@ OPTIONS
 
 EXAMPLES
   npx podgorniy/refdoc ./docs ./backstage
+  npx podgorniy/refdoc ./docs ./backstage --id F-32.9
+  npx podgorniy/refdoc --id M3 --view graph        # navigates already-running UI!
   npx podgorniy/refdoc inspect ./docs ./backstage
   npx podgorniy/refdoc build ./docs --out ./site
 `.trim();
@@ -2238,12 +2541,14 @@ function parseArgs(argv) {
     command: "serve",
     paths: [],
     port: 4173,
+    explicitPort: false,
     host: "127.0.0.1",
     open: true,
     watch: true,
     outDir: "./refdoc-site",
     json: false,
-    noLocalIds: false
+    noLocalIds: false,
+    ids: []
   };
   let i = 0;
   if (argv[0] && ["serve", "build", "inspect", "init"].includes(argv[0])) {
@@ -2266,6 +2571,7 @@ function parseArgs(argv) {
         throw new Error(`Invalid --port value: ${argv[i]}`);
       }
       res.port = val;
+      res.explicitPort = true;
     } else if (arg === "-H" || arg === "--host") {
       res.host = argv[++i] ?? "127.0.0.1";
     } else if (arg === "-c" || arg === "--config") {
@@ -2274,6 +2580,19 @@ function parseArgs(argv) {
       res.outDir = argv[++i] ?? "./refdoc-site";
     } else if (arg === "-t" || arg === "--title") {
       res.title = argv[++i];
+    } else if (arg === "-d" || arg === "--doc") {
+      const val = argv[++i];
+      if (!val) throw new Error("Missing value for --doc");
+      res.doc = val;
+    } else if (arg === "-i" || arg === "--id") {
+      const val = argv[++i];
+      if (!val) throw new Error("Missing value for --id");
+      res.ids.push(val);
+    } else if (arg === "-V" || arg === "--view") {
+      const val = argv[++i];
+      if (!val) throw new Error("Missing value for --view");
+      normalizeViewMode(val);
+      res.view = val;
     } else if (arg === "--no-open") {
       res.open = false;
     } else if (arg === "--no-watch") {
@@ -2299,6 +2618,48 @@ async function main() {
   if (args.command === "version") {
     console.log("refdoc 0.1.0");
     return;
+  }
+  const hasNavTarget = Boolean(args.doc || args.ids.length > 0 || args.view);
+  if (args.command === "serve" && (hasNavTarget || !args.explicitPort)) {
+    const running2 = await findRunningInstance({
+      host: args.host,
+      port: args.port,
+      explicitPaths: args.paths
+    });
+    if (running2 && (hasNavTarget || args.paths.length > 0)) {
+      const navReq = {
+        doc: args.doc,
+        ids: args.ids.length > 0 ? args.ids : void 0,
+        view: args.view
+      };
+      const result = await sendRemoteNavigate(running2.url, navReq);
+      if (!result.ok) {
+        throw new Error(result.error ?? "Failed to navigate running refdoc server");
+      }
+      for (const w of result.target.warnings) {
+        console.warn(`  [refdoc] Warning: ${w}`);
+      }
+      const summaryParts = [];
+      if (result.target.pinKeys.length > 0) summaryParts.push(result.target.pinKeys.join(", "));
+      if (result.target.docPath) summaryParts.push(result.target.docPath);
+      if (result.target.mode !== "doc") summaryParts.push(`view=${result.target.mode}`);
+      if (result.clientsNotified > 0) {
+        console.log(
+          `  Navigated running refdoc (${running2.url}) -> ${summaryParts.join(" \xB7 ") || "home"} (${result.clientsNotified} connected tab${result.clientsNotified === 1 ? "" : "s"})`
+        );
+      } else {
+        console.log(
+          `  Running refdoc found at ${running2.url} (no active browser tab connected).`
+        );
+        if (args.open) {
+          openBrowser(result.openUrl);
+          console.log(`  Opened ${result.openUrl}`);
+        } else {
+          console.log(`  URL: ${result.openUrl}`);
+        }
+      }
+      return;
+    }
   }
   const config = resolveConfig(args.paths, {
     configPath: args.configPath,
@@ -2404,11 +2765,12 @@ refdoc inspect \u2014 ${index2.title}`);
     host: args.host,
     port: args.port,
     open: args.open,
-    watch: args.watch
+    watch: args.watch,
+    initialNav: hasNavTarget ? { doc: args.doc, ids: args.ids, view: args.view } : void 0
   });
   const { index } = running.getBuildResult();
   console.log(`
-  refdoc ready at ${running.url}`);
+  refdoc ready at ${running.openUrl}`);
   console.log(
     `  Indexed ${index.stats.docCount} docs \xB7 ${index.stats.globalEntityCount} global IDs \xB7 ${index.stats.referenceCount} cross-refs (${index.stats.indexTimeMs}ms)`
   );

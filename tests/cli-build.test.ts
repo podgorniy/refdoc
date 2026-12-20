@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { resolveConfig } from '../src/core/config.js';
 import { startServer } from '../src/cli/server.js';
 import { buildStaticSite } from '../src/cli/build.js';
+
+const execFileAsync = promisify(execFile);
 
 const CLI_BIN = path.resolve(process.cwd(), 'dist', 'cli.js');
 
@@ -63,8 +66,18 @@ test('CLI inspect, HTTP server endpoints, and static site build work end-to-end'
       port: 0,
       open: false,
       watch: false,
+      registerInstance: false,
+      initialNav: { ids: ['REQ-1'] },
     });
     try {
+      assert.match(server.openUrl, /#doc=spec\.md&anchor=refdef-REQ-1&pin=REQ-1/);
+
+      const healthRes = await fetch(`${server.url}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const health = (await healthRes.json()) as { ok: boolean; app: string };
+      assert.equal(health.ok, true);
+      assert.equal(health.app, 'refdoc');
+
       const idxRes = await fetch(`${server.url}/api/index`);
       assert.equal(idxRes.status, 200);
       const idx = (await idxRes.json()) as { docOrder: string[]; entities: Record<string, unknown> };
@@ -80,6 +93,37 @@ test('CLI inspect, HTTP server endpoints, and static site build work end-to-end'
       assert.equal(htmlRes.status, 200);
       const html = await htmlRes.text();
       assert.match(html, /<div id="app"><\/div>/);
+
+      // 4. Live remote navigation via CLI into already-running server over SSE
+      const sseController = new AbortController();
+      const sseRes = await fetch(`${server.url}/api/events`, { signal: sseController.signal });
+      assert.equal(sseRes.status, 200);
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+
+      // Read initial connected event
+      const firstChunk = await reader.read();
+      assert.match(decoder.decode(firstChunk.value), /"type":"connected"/);
+
+      // Invoke CLI pointing at the running server's port with --id and --view
+      const { stdout: navOut } = await execFileAsync(
+        process.execPath,
+        [CLI_BIN, '--port', String(server.port), '--id', 'REQ-2', '--view', 'graph', '--no-open'],
+        { encoding: 'utf8' },
+      );
+      assert.match(navOut, /Navigated running refdoc/);
+      assert.match(navOut, /REQ-2/);
+      assert.match(navOut, /view=graph/);
+
+      // Verify the connected SSE client received the navigate event live!
+      const navChunk = await reader.read();
+      const navText = decoder.decode(navChunk.value);
+      assert.match(navText, /"type":"navigate"/);
+      assert.match(navText, /"mode":"graph"/);
+      assert.match(navText, /"focusKey":"REQ-2"/);
+      assert.match(navText, /"pinKeys":\["REQ-2"\]/);
+
+      sseController.abort();
     } finally {
       await server.close();
     }

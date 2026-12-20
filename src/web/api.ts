@@ -1,9 +1,18 @@
 import type { RefdocIndex, RenderedDocPayload } from '../core/types.js';
+import type { ViewMode } from '../core/navigate.js';
 
 declare global {
   interface Window {
     __REFDOC_STATIC__?: boolean;
   }
+}
+
+export interface NavigateEventPayload {
+  mode: ViewMode;
+  docPath?: string;
+  anchorId?: string;
+  pinKeys: string[];
+  focusKey?: string;
 }
 
 let staticManifest: Record<string, string> | null = null;
@@ -45,16 +54,36 @@ export async function fetchDoc(docPath: string): Promise<RenderedDocPayload> {
   return (await res.json()) as RenderedDocPayload;
 }
 
-export function subscribeEvents(onReindexed: () => void, onConnected?: () => void): () => void {
+export function subscribeEvents(handlers: {
+  onReindexed(): void;
+  onNavigate?(payload: NavigateEventPayload): void;
+  onConnected?(): void;
+}): () => void {
   if (isStaticMode() || typeof EventSource === 'undefined') {
     return () => {};
   }
   const es = new EventSource('/api/events');
   es.onmessage = (ev) => {
     try {
-      const data = JSON.parse(ev.data) as { type?: string };
-      if (data.type === 'connected') onConnected?.();
-      if (data.type === 'reindexed') onReindexed();
+      const data = JSON.parse(ev.data) as {
+        type?: string;
+        mode?: ViewMode;
+        docPath?: string;
+        anchorId?: string;
+        pinKeys?: string[];
+        focusKey?: string;
+      };
+      if (data.type === 'connected') handlers.onConnected?.();
+      if (data.type === 'reindexed') handlers.onReindexed();
+      if (data.type === 'navigate') {
+        handlers.onNavigate?.({
+          mode: data.mode ?? 'doc',
+          docPath: data.docPath,
+          anchorId: data.anchorId,
+          pinKeys: Array.isArray(data.pinKeys) ? data.pinKeys : [],
+          focusKey: data.focusKey,
+        });
+      }
     } catch {
       // ignore malformed event
     }

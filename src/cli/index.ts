@@ -2,13 +2,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveConfig } from '../core/config.js';
 import { buildIndex } from '../core/indexer.js';
-import { startServer } from './server.js';
+import { normalizeViewMode } from '../core/navigate.js';
+import {
+  findRunningInstance,
+  openBrowser,
+  sendRemoteNavigate,
+  startServer,
+} from './server.js';
 import { buildStaticSite } from './build.js';
 
 interface ParsedArgs {
   command: 'serve' | 'build' | 'inspect' | 'init' | 'help' | 'version';
   paths: string[];
   port: number;
+  explicitPort: boolean;
   host: string;
   open: boolean;
   watch: boolean;
@@ -17,19 +24,25 @@ interface ParsedArgs {
   json: boolean;
   title?: string;
   noLocalIds: boolean;
+  doc?: string;
+  ids: string[];
+  view?: string;
 }
 
 const HELP_TEXT = `
 refdoc — Cross-referenced markdown documentation indexer & web explorer
 
 USAGE
-  refdoc [paths...] [options]              Index docs and start web UI (alias for "serve")
+  refdoc [paths...] [options]              Index docs & start web UI (or navigate running UI)
   refdoc serve [paths...] [options]        Index docs, watch for changes, and serve web UI
   refdoc build [paths...] --out <dir>      Export standalone static web bundle
   refdoc inspect [paths...] [--json]       Print detected ID categories, counts & diagnostics
   refdoc init [paths...]                   Generate a starter refdoc.config.json
 
 OPTIONS
+  -d, --doc <path>         Open a specific document (e.g. docs/features.md or features.md)
+  -i, --id <id>            Jump to an ID's definition & pin it (repeatable: --id F-38 --id "[model]")
+  -V, --view <mode>        Open a specific view: reader | categories | graph | diagnostics
   -p, --port <number>      Server port (default: 4173)
   -H, --host <addr>        Server bind address (default: 127.0.0.1)
   -c, --config <file>      Path to refdoc.config.json
@@ -44,6 +57,8 @@ OPTIONS
 
 EXAMPLES
   npx podgorniy/refdoc ./docs ./backstage
+  npx podgorniy/refdoc ./docs ./backstage --id F-32.9
+  npx podgorniy/refdoc --id M3 --view graph        # navigates already-running UI!
   npx podgorniy/refdoc inspect ./docs ./backstage
   npx podgorniy/refdoc build ./docs --out ./site
 `.trim();
@@ -53,12 +68,14 @@ function parseArgs(argv: string[]): ParsedArgs {
     command: 'serve',
     paths: [],
     port: 4173,
+    explicitPort: false,
     host: '127.0.0.1',
     open: true,
     watch: true,
     outDir: './refdoc-site',
     json: false,
     noLocalIds: false,
+    ids: [],
   };
 
   let i = 0;
@@ -83,6 +100,7 @@ function parseArgs(argv: string[]): ParsedArgs {
         throw new Error(`Invalid --port value: ${argv[i]}`);
       }
       res.port = val;
+      res.explicitPort = true;
     } else if (arg === '-H' || arg === '--host') {
       res.host = argv[++i] ?? '127.0.0.1';
     } else if (arg === '-c' || arg === '--config') {
@@ -91,6 +109,19 @@ function parseArgs(argv: string[]): ParsedArgs {
       res.outDir = argv[++i] ?? './refdoc-site';
     } else if (arg === '-t' || arg === '--title') {
       res.title = argv[++i];
+    } else if (arg === '-d' || arg === '--doc') {
+      const val = argv[++i];
+      if (!val) throw new Error('Missing value for --doc');
+      res.doc = val;
+    } else if (arg === '-i' || arg === '--id') {
+      const val = argv[++i];
+      if (!val) throw new Error('Missing value for --id');
+      res.ids.push(val);
+    } else if (arg === '-V' || arg === '--view') {
+      const val = argv[++i];
+      if (!val) throw new Error('Missing value for --view');
+      normalizeViewMode(val); // validate upfront
+      res.view = val;
     } else if (arg === '--no-open') {
       res.open = false;
     } else if (arg === '--no-watch') {
@@ -119,6 +150,54 @@ async function main(): Promise<void> {
   if (args.command === 'version') {
     console.log('refdoc 0.1.0');
     return;
+  }
+
+  const hasNavTarget = Boolean(args.doc || args.ids.length > 0 || args.view);
+
+  // If serving (or navigating with --doc / --id / --view), check if a matching refdoc
+  // server is already running and navigate it live instead of starting a duplicate server!
+  if (args.command === 'serve' && (hasNavTarget || !args.explicitPort)) {
+    const running = await findRunningInstance({
+      host: args.host,
+      port: args.port,
+      explicitPaths: args.paths,
+    });
+
+    if (running && (hasNavTarget || args.paths.length > 0)) {
+      const navReq = {
+        doc: args.doc,
+        ids: args.ids.length > 0 ? args.ids : undefined,
+        view: args.view,
+      };
+      const result = await sendRemoteNavigate(running.url, navReq);
+      if (!result.ok) {
+        throw new Error(result.error ?? 'Failed to navigate running refdoc server');
+      }
+      for (const w of result.target.warnings) {
+        console.warn(`  [refdoc] Warning: ${w}`);
+      }
+      const summaryParts: string[] = [];
+      if (result.target.pinKeys.length > 0) summaryParts.push(result.target.pinKeys.join(', '));
+      if (result.target.docPath) summaryParts.push(result.target.docPath);
+      if (result.target.mode !== 'doc') summaryParts.push(`view=${result.target.mode}`);
+
+      if (result.clientsNotified > 0) {
+        console.log(
+          `  Navigated running refdoc (${running.url}) -> ${summaryParts.join(' · ') || 'home'} (${result.clientsNotified} connected tab${result.clientsNotified === 1 ? '' : 's'})`,
+        );
+      } else {
+        console.log(
+          `  Running refdoc found at ${running.url} (no active browser tab connected).`,
+        );
+        if (args.open) {
+          openBrowser(result.openUrl);
+          console.log(`  Opened ${result.openUrl}`);
+        } else {
+          console.log(`  URL: ${result.openUrl}`);
+        }
+      }
+      return;
+    }
   }
 
   const config = resolveConfig(args.paths, {
@@ -230,10 +309,13 @@ async function main(): Promise<void> {
     port: args.port,
     open: args.open,
     watch: args.watch,
+    initialNav: hasNavTarget
+      ? { doc: args.doc, ids: args.ids, view: args.view }
+      : undefined,
   });
 
   const { index } = running.getBuildResult();
-  console.log(`\n  refdoc ready at ${running.url}`);
+  console.log(`\n  refdoc ready at ${running.openUrl}`);
   console.log(
     `  Indexed ${index.stats.docCount} docs · ${index.stats.globalEntityCount} global IDs · ${index.stats.referenceCount} cross-refs (${index.stats.indexTimeMs}ms)`,
   );
