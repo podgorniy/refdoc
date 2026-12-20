@@ -1,0 +1,47 @@
+{
+  "name": "refdoc",
+  "version": "0.1.0",
+  "description": "Cross-referenced markdown documentation indexer and interactive web explorer",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/podgorniy/refdoc.git"
+  },
+  "bin": {
+    "refdoc": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "scripts",
+    "src",
+    "tsconfig.json",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/build.mjs --tests && node --test dist-test/*.test.js",
+    "dev": "node scripts/build.mjs && node dist/cli.js"
+  },
+  "dependencies": {
+    "mdast-util-to-string": "^4.0.0",
+    "rehype-stringify": "^10.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "^11.0.0",
+    "remark-rehype": "^11.1.2",
+    "unified": "^11.0.5",
+    "unist-util-visit": "^5.0.0"
+  },
+  "devDependencies": {
+    "@types/mdast": "^4.0.4",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "preact": "^10.25.4",
+    "typescript": "^5.7.3"
+  }
+}

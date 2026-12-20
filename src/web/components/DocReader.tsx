@@ -1,0 +1,239 @@
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { RefdocIndex, RenderedDocPayload } from '../../core/types.js';
+
+interface DocReaderProps {
+  index: RefdocIndex;
+  docPayload: RenderedDocPayload | null;
+  loading: boolean;
+  error: string | null;
+  scrollTargetAnchor?: string | null;
+  onAnchorScrolled(): void;
+  highlightedEntityKey?: string | null;
+  onClearHighlight(): void;
+  onHoverEntity(entityKey: string, rect: DOMRect, depth: number): void;
+  onHoverLeave(depth: number): void;
+  onClickEntity(entityKey: string, opts?: { jumpToDef?: boolean; pin?: boolean }): void;
+  onNavigateDoc(docPath: string, anchor?: string): void;
+}
+
+export function DocReader({
+  index,
+  docPayload,
+  loading,
+  error,
+  scrollTargetAnchor,
+  onAnchorScrolled,
+  highlightedEntityKey,
+  onClearHighlight,
+  onHoverEntity,
+  onHoverLeave,
+  onClickEntity,
+  onNavigateDoc,
+}: DocReaderProps) {
+  const [showRaw, setShowRaw] = useState(false);
+  const [highlightIdx, setHighlightIdx] = useState(0);
+  const [highlightTotal, setHighlightTotal] = useState(0);
+  const contentRef = useRef<HTMLDivElement>(null);
+
+  // Scroll & flash target anchor when jumping to a definition or heading
+  useEffect(() => {
+    if (!scrollTargetAnchor || !docPayload || showRaw) return;
+    const container = contentRef.current;
+    if (!container) return;
+
+    const timer = setTimeout(() => {
+      if (scrollTargetAnchor === 'top') {
+        container.closest('.center-pane')?.scrollTo({ top: 0, behavior: 'smooth' });
+        onAnchorScrolled();
+        return;
+      }
+      const el =
+        container.querySelector(`[id="${CSS.escape(scrollTargetAnchor)}"]`) ??
+        document.getElementById(scrollTargetAnchor);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.classList.remove('refdef-flash');
+        void (el as HTMLElement).offsetWidth;
+        el.classList.add('refdef-flash');
+      }
+      onAnchorScrolled();
+    }, 50);
+
+    return () => clearTimeout(timer);
+  }, [scrollTargetAnchor, docPayload?.path, showRaw]);
+
+  // Highlight all occurrences of highlightedEntityKey inside the rendered doc
+  useEffect(() => {
+    const container = contentRef.current;
+    if (!container || showRaw) return;
+
+    const prev = container.querySelectorAll('.refdoc-ref-highlight, .refdoc-ref-highlight-active');
+    prev.forEach((el) => el.classList.remove('refdoc-ref-highlight', 'refdoc-ref-highlight-active'));
+
+    if (!highlightedEntityKey) {
+      setHighlightTotal(0);
+      setHighlightIdx(0);
+      return;
+    }
+
+    const matches = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        `.refdoc-ref[data-ref-key="${CSS.escape(highlightedEntityKey)}"]`,
+      ),
+    );
+    setHighlightTotal(matches.length);
+    if (matches.length === 0) {
+      setHighlightIdx(0);
+      return;
+    }
+
+    const clamped = ((highlightIdx % matches.length) + matches.length) % matches.length;
+    matches.forEach((el, i) => {
+      el.classList.add('refdoc-ref-highlight');
+      if (i === clamped) {
+        el.classList.add('refdoc-ref-highlight-active');
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  }, [highlightedEntityKey, highlightIdx, docPayload?.path, showRaw]);
+
+  // Reset highlight index when target changes
+  useEffect(() => {
+    setHighlightIdx(0);
+  }, [highlightedEntityKey, docPayload?.path]);
+
+  // Event delegation for interactive .refdoc-ref chips and in-app .refdoc-doc-link links
+  const handleMouseOver = (ev: MouseEvent) => {
+    const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.refdoc-ref');
+    if (!target) return;
+    const key = target.dataset.refKey;
+    if (key) {
+      onHoverEntity(key, target.getBoundingClientRect(), 0);
+    }
+  };
+
+  const handleMouseOut = (ev: MouseEvent) => {
+    const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.refdoc-ref');
+    if (!target) return;
+    onHoverLeave(0);
+  };
+
+  const handleClick = (ev: MouseEvent) => {
+    const refEl = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.refdoc-ref');
+    if (refEl) {
+      ev.preventDefault();
+      const key = refEl.dataset.refKey;
+      if (key) {
+        onClickEntity(key, {
+          jumpToDef: ev.shiftKey,
+          pin: ev.metaKey || ev.ctrlKey,
+        });
+      }
+      return;
+    }
+
+    const docLink = (ev.target as HTMLElement | null)?.closest<HTMLElement>('a[data-doc-link]');
+    if (docLink) {
+      ev.preventDefault();
+      const targetDoc = docLink.dataset.docLink;
+      const targetHash = docLink.dataset.docHash;
+      if (targetDoc) {
+        onNavigateDoc(targetDoc, targetHash);
+      }
+    }
+  };
+
+  if (loading && !docPayload) {
+    return <div class="empty-state">Loading document…</div>;
+  }
+
+  if (error) {
+    return <div class="empty-state" style={{ color: 'var(--danger)' }}>{error}</div>;
+  }
+
+  if (!docPayload) {
+    return <div class="empty-state">Select a document from the left sidebar to begin exploring.</div>;
+  }
+
+  const { doc } = docPayload;
+  const highlightedEntity = highlightedEntityKey ? index.entities[highlightedEntityKey] : null;
+
+  return (
+    <div>
+      {highlightedEntity && (
+        <div class="highlight-banner">
+          <span>
+            Highlighting <strong>{highlightedEntity.displayId}</strong>:{' '}
+            {highlightTotal > 0 ? `${(highlightIdx % highlightTotal) + 1} / ${highlightTotal}` : '0 occurrences'}
+          </span>
+          {highlightTotal > 1 && (
+            <>
+              <button
+                class="mini-btn"
+                onClick={() => setHighlightIdx((i) => (i - 1 + highlightTotal) % highlightTotal)}
+              >
+                ← Prev
+              </button>
+              <button
+                class="mini-btn"
+                onClick={() => setHighlightIdx((i) => (i + 1) % highlightTotal)}
+              >
+                Next →
+              </button>
+            </>
+          )}
+          <button
+            class="mini-btn primary"
+            onClick={() => onClickEntity(highlightedEntity.key, { pin: true })}
+          >
+            Inspect
+          </button>
+          <button
+            class="mini-btn"
+            style={{ marginLeft: 'auto' }}
+            onClick={onClearHighlight}
+          >
+            Clear
+          </button>
+        </div>
+      )}
+
+      <div class="doc-container">
+        <div class="doc-header">
+          <div class="doc-path-bar">
+            <span class="doc-path-chip">{doc.path}</span>
+            <button
+              class={`mini-btn ${showRaw ? 'primary' : ''}`}
+              style={{ marginLeft: 'auto' }}
+              onClick={() => setShowRaw((v) => !v)}
+            >
+              {showRaw ? 'Rendered' : 'Raw Markdown'}
+            </button>
+          </div>
+          <div class="doc-meta-strip">
+            <span>{doc.wordCount.toLocaleString()} words</span>
+            <span>·</span>
+            <span>{doc.definedKeys.length} defined IDs</span>
+            <span>·</span>
+            <span>{doc.referenced.length} referenced IDs</span>
+            <span>·</span>
+            <span>{doc.backlinks.length} backlinks</span>
+          </div>
+        </div>
+
+        {showRaw ? (
+          <pre class="raw-markdown">{docPayload.rawMarkdown}</pre>
+        ) : (
+          <div
+            ref={contentRef}
+            class="markdown-body"
+            onMouseOver={handleMouseOver}
+            onMouseOut={handleMouseOut}
+            onClick={handleClick}
+            dangerouslySetInnerHTML={{ __html: docPayload.html }}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
