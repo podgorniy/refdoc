@@ -7,6 +7,18 @@ import {
   NavigateEventPayload,
   subscribeEvents,
 } from './api.js';
+import {
+  BrowserHistoryState,
+  CenterMode,
+  formatDocumentTitle,
+  formatLocationLabel,
+  isBrowserHistoryState,
+  isSameLocation,
+  NavHistoryEntry,
+  NavLocation,
+  parseHash,
+  serializeLocationHash,
+} from './history.js';
 import { Sidebar } from './components/Sidebar.js';
 import { DocReader } from './components/DocReader.js';
 import { HoverLayer, HoverPopoverStack } from './components/HoverPopoverStack.js';
@@ -15,39 +27,28 @@ import { CategoryMatrix, DiagnosticsView } from './components/CategoryMatrix.js'
 import { EgoGraph } from './components/EgoGraph.js';
 import { CommandPalette } from './components/CommandPalette.js';
 
-type CenterMode = 'doc' | 'matrix' | 'diagnostics' | 'graph';
+const SESSION_ID = `refdoc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-function readInitialHash(): {
-  doc?: string;
-  anchor?: string;
-  mode?: CenterMode;
-  focus?: string;
-  pins: string[];
-} {
-  const raw = window.location.hash.replace(/^#/, '');
-  if (!raw) return { pins: [] };
-  const params = new URLSearchParams(raw);
-  const mode = params.get('mode') as CenterMode | null;
-  const rawPins = params.getAll('pin').flatMap((v) => v.split(','));
-  const pins = rawPins.map((s) => s.trim()).filter(Boolean);
-  return {
-    doc: params.get('doc') ?? undefined,
-    anchor: params.get('anchor') ?? undefined,
-    mode: mode && ['doc', 'matrix', 'diagnostics', 'graph'].includes(mode) ? mode : undefined,
-    focus: params.get('focus') ?? undefined,
-    pins,
-  };
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  return target.isContentEditable;
 }
 
-function writeHash(state: { doc?: string; mode?: CenterMode; focus?: string }) {
-  const params = new URLSearchParams();
-  if (state.mode && state.mode !== 'doc') params.set('mode', state.mode);
-  if (state.doc) params.set('doc', state.doc);
-  if (state.focus) params.set('focus', state.focus);
-  const next = `#${params.toString()}`;
-  if (window.location.hash !== next) {
-    window.history.replaceState(null, '', next);
-  }
+function getDefaultDoc(idx: RefdocIndex): string {
+  return (
+    idx.docOrder.find((p) => /readme|model|features|index/i.test(p)) ??
+    idx.docOrder[0] ??
+    ''
+  );
+}
+
+function getDefaultGraphFocus(idx: RefdocIndex): string {
+  const firstGlobal = Object.values(idx.entities).find(
+    (e) => e.scope === 'global' && e.categoryId !== 'docs' && e.outgoingKeys.length > 0,
+  );
+  return firstGlobal?.key ?? Object.keys(idx.entities)[0] ?? '';
 }
 
 export function App() {
@@ -63,6 +64,7 @@ export function App() {
 
   const [centerMode, setCenterMode] = useState<CenterMode>('doc');
   const [activeDocPath, setActiveDocPath] = useState<string>('');
+  const [showRaw, setShowRaw] = useState(false);
   const [docPayload, setDocPayload] = useState<RenderedDocPayload | null>(null);
   const [docLoading, setDocLoading] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
@@ -87,6 +89,26 @@ export function App() {
   const [showLeft, setShowLeft] = useState(true);
   const [showRight, setShowRight] = useState(true);
 
+  // Synchronized browser + in-app navigation history
+  const navStackRef = useRef<NavHistoryEntry[]>([]);
+  const navIndexRef = useRef<number>(-1);
+  const nextNavIdRef = useRef<number>(0);
+  const browserSyncModeRef = useRef<'history' | 'hash' | 'memory'>('history');
+  const lastSyncedHashRef = useRef<string>('');
+  const pendingScrollRestoreRef = useRef<{
+    mode: CenterMode;
+    docPath: string;
+    raw: boolean;
+    scrollTop: number;
+  } | null>(null);
+  const [scrollRestoreNonce, setScrollRestoreNonce] = useState(0);
+  const [navMeta, setNavMeta] = useState<{
+    canGoBack: boolean;
+    canGoForward: boolean;
+    backLabel?: string;
+    forwardLabel?: string;
+  }>({ canGoBack: false, canGoForward: false });
+
   // Recursive hover popover stack state + timers
   const [hoverLayers, setHoverLayers] = useState<HoverLayer[]>([]);
   const openTimerRef = useRef<number | null>(null);
@@ -94,12 +116,25 @@ export function App() {
   const docCacheRef = useRef<Map<string, RenderedDocPayload>>(new Map());
   const centerPaneRef = useRef<HTMLElement>(null);
 
-  // Reset center scroll position when switching top-level views
+  // Restore saved scrollTop after Back/Forward navigation finishes rendering
   useEffect(() => {
-    if (centerPaneRef.current) {
-      centerPaneRef.current.scrollTop = 0;
+    const pending = pendingScrollRestoreRef.current;
+    if (!pending) return;
+    if (pending.mode !== centerMode) return;
+    if (
+      pending.mode === 'doc' &&
+      (docPayload?.path !== pending.docPath || showRaw !== pending.raw)
+    ) {
+      return;
     }
-  }, [centerMode]);
+    pendingScrollRestoreRef.current = null;
+    const targetTop = pending.scrollTop;
+    requestAnimationFrame(() => {
+      if (centerPaneRef.current) {
+        centerPaneRef.current.scrollTop = targetTop;
+      }
+    });
+  }, [centerMode, docPayload?.path, showRaw, scrollRestoreNonce]);
 
   // Apply theme to document root
   useEffect(() => {
@@ -107,31 +142,402 @@ export function App() {
     localStorage.setItem('refdoc-theme', theme);
   }, [theme]);
 
+  // Hover popover orchestration (recursive!)
+  const clearHoverTimers = useCallback(() => {
+    if (openTimerRef.current !== null) {
+      window.clearTimeout(openTimerRef.current);
+      openTimerRef.current = null;
+    }
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const closeAllHovers = useCallback(() => {
+    clearHoverTimers();
+    setHoverLayers([]);
+  }, [clearHoverTimers]);
+
+  const syncNavMeta = useCallback(() => {
+    const stack = navStackRef.current;
+    const idx = navIndexRef.current;
+    setNavMeta({
+      canGoBack: idx > 0,
+      canGoForward: idx >= 0 && idx < stack.length - 1,
+      backLabel: idx > 0 ? stack[idx - 1]?.label : undefined,
+      forwardLabel: idx >= 0 && idx < stack.length - 1 ? stack[idx + 1]?.label : undefined,
+    });
+  }, []);
+
+  const saveCurrentScrollTop = useCallback(() => {
+    const idx = navIndexRef.current;
+    const entry = navStackRef.current[idx];
+    if (entry && centerPaneRef.current) {
+      entry.scrollTop = centerPaneRef.current.scrollTop;
+    }
+  }, []);
+
+  const applyLocationToState = useCallback(
+    (
+      loc: NavLocation,
+      idx: RefdocIndex,
+      opts: { restoreScrollTop?: number; scrollToAnchor?: boolean } = {},
+    ) => {
+      closeAllHovers();
+      setCenterMode(loc.mode);
+      setShowRaw(Boolean(loc.raw));
+
+      if (loc.docPath && idx.docs[loc.docPath]) {
+        setActiveDocPath(loc.docPath);
+      }
+
+      if (loc.focusKey && idx.entities[loc.focusKey]) {
+        setGraphFocusKey(loc.focusKey);
+      } else if (loc.mode === 'graph') {
+        const fallbackFocus = getDefaultGraphFocus(idx);
+        if (fallbackFocus) setGraphFocusKey(fallbackFocus);
+      }
+
+      if (loc.matrixCategoryId) {
+        setMatrixCategoryId(loc.matrixCategoryId);
+      }
+
+      document.title = formatDocumentTitle(loc, idx);
+
+      if (typeof opts.restoreScrollTop === 'number') {
+        setScrollAnchor(null);
+        pendingScrollRestoreRef.current = {
+          mode: loc.mode,
+          docPath: loc.docPath,
+          raw: Boolean(loc.raw),
+          scrollTop: opts.restoreScrollTop,
+        };
+        setScrollRestoreNonce((n) => n + 1);
+      } else {
+        pendingScrollRestoreRef.current = null;
+        if (loc.mode === 'doc') {
+          if (opts.scrollToAnchor !== false) {
+            requestScroll(loc.anchor ?? 'top');
+          }
+        } else {
+          setScrollAnchor(null);
+          requestAnimationFrame(() => {
+            if (centerPaneRef.current) {
+              centerPaneRef.current.scrollTop = 0;
+            }
+          });
+        }
+      }
+    },
+    [closeAllHovers, requestScroll],
+  );
+
+  const pushOrReplaceBrowser = useCallback((entry: NavHistoryEntry, replace: boolean) => {
+    const hash = serializeLocationHash(entry.location);
+    const state: BrowserHistoryState = {
+      refdocSessionId: SESSION_ID,
+      refdocNavId: entry.id,
+      location: entry.location,
+    };
+    try {
+      if (replace) {
+        window.history.replaceState(state, '', hash);
+      } else {
+        window.history.pushState(state, '', hash);
+      }
+      browserSyncModeRef.current = 'history';
+      lastSyncedHashRef.current = window.location.hash;
+    } catch {
+      try {
+        if (replace) {
+          window.location.replace(hash);
+        } else {
+          window.location.hash = hash;
+        }
+        browserSyncModeRef.current = 'hash';
+        lastSyncedHashRef.current = window.location.hash;
+      } catch {
+        browserSyncModeRef.current = 'memory';
+      }
+    }
+  }, []);
+
+  const commitNavigation = useCallback(
+    (
+      patch: Partial<NavLocation>,
+      opts?: { replace?: boolean; forceScroll?: boolean; indexOverride?: RefdocIndex },
+    ) => {
+      const idx = opts?.indexOverride ?? indexRef.current;
+      if (!idx) return;
+
+      const currentEntry = navStackRef.current[navIndexRef.current];
+      const current = currentEntry?.location;
+
+      const nextMode: CenterMode = patch.mode ?? current?.mode ?? 'doc';
+      const candidateDoc = patch.docPath ?? current?.docPath ?? getDefaultDoc(idx);
+      const nextDocPath = candidateDoc && idx.docs[candidateDoc] ? candidateDoc : getDefaultDoc(idx);
+
+      let nextFocus = patch.focusKey ?? current?.focusKey;
+      if (nextMode === 'graph' && (!nextFocus || !idx.entities[nextFocus])) {
+        nextFocus = getDefaultGraphFocus(idx);
+      }
+
+      const nextCat = patch.matrixCategoryId ?? current?.matrixCategoryId ?? 'all';
+      const nextAnchor =
+        nextMode === 'doc'
+          ? 'anchor' in patch
+            ? patch.anchor === 'top'
+              ? undefined
+              : patch.anchor
+            : undefined
+          : undefined;
+      const nextRaw =
+        nextMode === 'doc' ? ('raw' in patch ? Boolean(patch.raw) : false) : false;
+
+      const nextLoc: NavLocation = {
+        mode: nextMode,
+        docPath: nextDocPath,
+        anchor: nextAnchor,
+        raw: nextRaw,
+        focusKey: nextFocus,
+        matrixCategoryId: nextCat,
+      };
+
+      if (current && !opts?.replace && isSameLocation(current, nextLoc)) {
+        if (nextLoc.mode === 'doc' && (nextLoc.anchor || opts?.forceScroll)) {
+          requestScroll(nextLoc.anchor ?? 'top');
+        }
+        closeAllHovers();
+        return;
+      }
+
+      if (!opts?.replace) {
+        saveCurrentScrollTop();
+      }
+
+      const entry: NavHistoryEntry = {
+        id: ++nextNavIdRef.current,
+        location: nextLoc,
+        label: formatLocationLabel(nextLoc, idx),
+      };
+
+      const isInitial = navStackRef.current.length === 0;
+      if (opts?.replace || isInitial) {
+        if (isInitial) {
+          navStackRef.current = [entry];
+          navIndexRef.current = 0;
+        } else {
+          navStackRef.current[navIndexRef.current] = entry;
+        }
+        pushOrReplaceBrowser(entry, true);
+      } else {
+        navStackRef.current = [...navStackRef.current.slice(0, navIndexRef.current + 1), entry];
+        navIndexRef.current = navStackRef.current.length - 1;
+        pushOrReplaceBrowser(entry, false);
+      }
+
+      applyLocationToState(nextLoc, idx, { scrollToAnchor: true });
+      syncNavMeta();
+    },
+    [
+      applyLocationToState,
+      closeAllHovers,
+      pushOrReplaceBrowser,
+      requestScroll,
+      saveCurrentScrollTop,
+      syncNavMeta,
+    ],
+  );
+
+  const goBack = useCallback(() => {
+    const idx = indexRef.current;
+    if (!idx || navIndexRef.current <= 0) return;
+    saveCurrentScrollTop();
+    if (browserSyncModeRef.current === 'memory') {
+      navIndexRef.current -= 1;
+      const target = navStackRef.current[navIndexRef.current];
+      if (target) {
+        applyLocationToState(target.location, idx, {
+          restoreScrollTop: target.scrollTop,
+          scrollToAnchor: target.scrollTop === undefined,
+        });
+      }
+      syncNavMeta();
+      return;
+    }
+    window.history.back();
+  }, [applyLocationToState, saveCurrentScrollTop, syncNavMeta]);
+
+  const goForward = useCallback(() => {
+    const idx = indexRef.current;
+    if (!idx || navIndexRef.current < 0 || navIndexRef.current >= navStackRef.current.length - 1) {
+      return;
+    }
+    saveCurrentScrollTop();
+    if (browserSyncModeRef.current === 'memory') {
+      navIndexRef.current += 1;
+      const target = navStackRef.current[navIndexRef.current];
+      if (target) {
+        applyLocationToState(target.location, idx, {
+          restoreScrollTop: target.scrollTop,
+          scrollToAnchor: target.scrollTop === undefined,
+        });
+      }
+      syncNavMeta();
+      return;
+    }
+    window.history.forward();
+  }, [applyLocationToState, saveCurrentScrollTop, syncNavMeta]);
+
+  // Listen to browser Back / Forward (popstate) and hashchange fallback
+  useEffect(() => {
+    const restoreFromHash = () => {
+      const idx = indexRef.current;
+      if (!idx) return;
+      const parsed = parseHash(window.location.hash);
+      const current = navStackRef.current[navIndexRef.current]?.location;
+      const loc: NavLocation = {
+        mode: parsed.mode ?? 'doc',
+        docPath:
+          (parsed.doc && idx.docs[parsed.doc] ? parsed.doc : undefined) ??
+          current?.docPath ??
+          getDefaultDoc(idx),
+        anchor: parsed.anchor && parsed.anchor !== 'top' ? parsed.anchor : undefined,
+        raw: Boolean(parsed.raw),
+        focusKey:
+          (parsed.focus && idx.entities[parsed.focus] ? parsed.focus : undefined) ??
+          current?.focusKey,
+        matrixCategoryId: parsed.cat ?? current?.matrixCategoryId ?? 'all',
+      };
+
+      // Check if hash matches an entry in our stack (e.g. hash-fallback mode)
+      const stack = navStackRef.current;
+      const curIdx = navIndexRef.current;
+      if (curIdx > 0 && isSameLocation(stack[curIdx - 1].location, loc)) {
+        navIndexRef.current = curIdx - 1;
+        const target = stack[curIdx - 1];
+        applyLocationToState(target.location, idx, {
+          restoreScrollTop: target.scrollTop,
+          scrollToAnchor: target.scrollTop === undefined,
+        });
+        syncNavMeta();
+        return;
+      }
+      if (curIdx >= 0 && curIdx + 1 < stack.length && isSameLocation(stack[curIdx + 1].location, loc)) {
+        navIndexRef.current = curIdx + 1;
+        const target = stack[curIdx + 1];
+        applyLocationToState(target.location, idx, {
+          restoreScrollTop: target.scrollTop,
+          scrollToAnchor: target.scrollTop === undefined,
+        });
+        syncNavMeta();
+        return;
+      }
+
+      const entry: NavHistoryEntry = {
+        id: ++nextNavIdRef.current,
+        location: loc,
+        label: formatLocationLabel(loc, idx),
+      };
+      navStackRef.current = [...stack.slice(0, curIdx + 1), entry];
+      navIndexRef.current = navStackRef.current.length - 1;
+      applyLocationToState(loc, idx, { scrollToAnchor: true });
+      syncNavMeta();
+    };
+
+    const onPopState = (ev: PopStateEvent) => {
+      const idx = indexRef.current;
+      if (!idx) return;
+      saveCurrentScrollTop();
+      lastSyncedHashRef.current = window.location.hash;
+
+      if (isBrowserHistoryState(ev.state) && ev.state.refdocSessionId === SESSION_ID) {
+        const targetIdx = navStackRef.current.findIndex((e) => e.id === ev.state.refdocNavId);
+        if (targetIdx >= 0) {
+          navIndexRef.current = targetIdx;
+          const target = navStackRef.current[targetIdx];
+          applyLocationToState(target.location, idx, {
+            restoreScrollTop: target.scrollTop,
+            scrollToAnchor: target.scrollTop === undefined,
+          });
+          syncNavMeta();
+          return;
+        }
+      }
+
+      if (isBrowserHistoryState(ev.state)) {
+        const rawLoc = ev.state.location;
+        const loc: NavLocation = {
+          mode: rawLoc.mode,
+          docPath: rawLoc.docPath && idx.docs[rawLoc.docPath] ? rawLoc.docPath : getDefaultDoc(idx),
+          anchor: rawLoc.anchor,
+          raw: Boolean(rawLoc.raw),
+          focusKey: rawLoc.focusKey && idx.entities[rawLoc.focusKey] ? rawLoc.focusKey : undefined,
+          matrixCategoryId: rawLoc.matrixCategoryId ?? 'all',
+        };
+        const entry: NavHistoryEntry = {
+          id: ++nextNavIdRef.current,
+          location: loc,
+          label: formatLocationLabel(loc, idx),
+        };
+        navStackRef.current = [entry];
+        navIndexRef.current = 0;
+        applyLocationToState(loc, idx, { scrollToAnchor: true });
+        syncNavMeta();
+        return;
+      }
+
+      restoreFromHash();
+    };
+
+    const onHashChange = () => {
+      if (window.location.hash === lastSyncedHashRef.current) return;
+      saveCurrentScrollTop();
+      lastSyncedHashRef.current = window.location.hash;
+      restoreFromHash();
+    };
+
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('hashchange', onHashChange);
+    };
+  }, [applyLocationToState, saveCurrentScrollTop, syncNavMeta]);
+
   // Apply a navigation payload (used for both initial hash and live CLI remote navigation)
   const applyNavigation = useCallback(
-    (payload: NavigateEventPayload, idx: RefdocIndex) => {
-      setHoverLayers([]);
-      setCenterMode(payload.mode);
+    (
+      payload: NavigateEventPayload & { matrixCategoryId?: string; raw?: boolean },
+      idx: RefdocIndex,
+      opts?: { replace?: boolean },
+    ) => {
+      const focusKey =
+        payload.focusKey && idx.entities[payload.focusKey]
+          ? payload.focusKey
+          : payload.mode === 'graph' && payload.pinKeys[0] && idx.entities[payload.pinKeys[0]]
+            ? payload.pinKeys[0]
+            : undefined;
 
-      if (payload.docPath && idx.docs[payload.docPath]) {
-        setActiveDocPath(payload.docPath);
-        requestScroll(payload.anchorId ?? 'top');
-      } else if (payload.anchorId) {
-        requestScroll(payload.anchorId);
-      }
-
-      if (payload.focusKey && idx.entities[payload.focusKey]) {
-        setGraphFocusKey(payload.focusKey);
-      } else if (payload.mode === 'graph' && payload.pinKeys[0] && idx.entities[payload.pinKeys[0]]) {
-        setGraphFocusKey(payload.pinKeys[0]);
-      }
+      commitNavigation(
+        {
+          mode: payload.mode,
+          docPath: payload.docPath && idx.docs[payload.docPath] ? payload.docPath : undefined,
+          anchor: payload.anchorId,
+          raw: payload.raw,
+          focusKey,
+          matrixCategoryId: payload.matrixCategoryId,
+        },
+        { replace: opts?.replace, forceScroll: true, indexOverride: idx },
+      );
 
       const validPins = payload.pinKeys.filter((k) => Boolean(idx.entities[k]));
       if (validPins.length > 0) {
         setShowRight(true);
         setRightTab('refs');
         setOpenCards((prev) => {
-          let next = [...prev];
+          const next = [...prev];
           // Insert in reverse order so pinKeys[0] lands on top
           for (let i = validPins.length - 1; i >= 0; i--) {
             const key = validPins[i];
@@ -160,7 +566,7 @@ export function App() {
         // ignore focus restriction
       }
     },
-    [requestScroll],
+    [commitNavigation],
   );
 
   // Load index initially and subscribe to SSE live updates
@@ -171,30 +577,32 @@ export function App() {
         indexRef.current = idx;
         setIndex(idx);
         setIndexError(null);
-        document.title = `${idx.title} — refdoc`;
         if (isReload) {
           docCacheRef.current.clear();
+          const current = navStackRef.current[navIndexRef.current]?.location;
+          if (current) {
+            document.title = formatDocumentTitle(current, idx);
+          }
+          return;
         }
 
-        if (!isReload) {
-          const init = readInitialHash();
-          const startDoc =
-            (init.doc && idx.docs[init.doc] ? init.doc : null) ??
-            idx.docOrder.find((p) => /readme|model|features|index/i.test(p)) ??
-            idx.docOrder[0] ??
-            '';
+        const init = parseHash(window.location.hash);
+        const startDoc =
+          (init.doc && idx.docs[init.doc] ? init.doc : null) ?? getDefaultDoc(idx);
 
-          applyNavigation(
-            {
-              mode: init.mode ?? 'doc',
-              docPath: startDoc || undefined,
-              anchorId: init.anchor,
-              pinKeys: init.pins,
-              focusKey: init.focus,
-            },
-            idx,
-          );
-        }
+        applyNavigation(
+          {
+            mode: init.mode ?? 'doc',
+            docPath: startDoc || undefined,
+            anchorId: init.anchor,
+            pinKeys: init.pins,
+            focusKey: init.focus,
+            matrixCategoryId: init.cat,
+            raw: init.raw,
+          },
+          idx,
+          { replace: true },
+        );
       } catch (err) {
         setIndexError(err instanceof Error ? err.message : String(err));
       }
@@ -208,7 +616,7 @@ export function App() {
       onReindexed: () => loadIndexData(true),
       onNavigate: (payload) => {
         if (indexRef.current) {
-          applyNavigation(payload, indexRef.current);
+          applyNavigation(payload, indexRef.current, { replace: false });
         }
       },
       onConnected: () => setLiveConnected(true),
@@ -247,17 +655,7 @@ export function App() {
     };
   }, [activeDocPath, index?.generatedAt]);
 
-  // Sync URL hash
-  useEffect(() => {
-    if (!index) return;
-    writeHash({
-      doc: activeDocPath || undefined,
-      mode: centerMode,
-      focus: centerMode === 'graph' ? graphFocusKey : undefined,
-    });
-  }, [activeDocPath, centerMode, graphFocusKey, index]);
-
-  // Global keyboard shortcuts (Cmd/Ctrl+K, Escape)
+  // Global keyboard shortcuts (Cmd/Ctrl+K, Escape, Alt+Left / Alt+Right)
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
@@ -265,23 +663,25 @@ export function App() {
         setPaletteOpen((v) => !v);
       } else if (ev.key === 'Escape') {
         setHoverLayers([]);
+      } else if (
+        ev.altKey &&
+        !ev.metaKey &&
+        !ev.ctrlKey &&
+        !ev.shiftKey &&
+        !isEditableTarget(ev.target)
+      ) {
+        if (ev.key === 'ArrowLeft') {
+          ev.preventDefault();
+          goBack();
+        } else if (ev.key === 'ArrowRight') {
+          ev.preventDefault();
+          goForward();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
-  // Hover popover orchestration (recursive!)
-  const clearHoverTimers = () => {
-    if (openTimerRef.current !== null) {
-      window.clearTimeout(openTimerRef.current);
-      openTimerRef.current = null;
-    }
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-  };
+  }, [goBack, goForward]);
 
   const handleHoverEntity = useCallback((entityKey: string, rect: DOMRect, depth: number) => {
     if (closeTimerRef.current !== null) {
@@ -333,18 +733,54 @@ export function App() {
     }, 260);
   }, []);
 
-  const closeAllHovers = useCallback(() => {
-    clearHoverTimers();
-    setHoverLayers([]);
-  }, []);
-
   // Navigation & Reference Stack Actions
-  const navigateToDoc = useCallback((docPath: string, anchorId?: string) => {
-    setCenterMode('doc');
-    setActiveDocPath(docPath);
-    requestScroll(anchorId ?? 'top');
-    closeAllHovers();
-  }, [closeAllHovers, requestScroll]);
+  const navigateToDoc = useCallback(
+    (docPath: string, anchorId?: string) => {
+      commitNavigation(
+        {
+          mode: 'doc',
+          docPath,
+          anchor: anchorId,
+          raw: false,
+        },
+        { forceScroll: true },
+      );
+    },
+    [commitNavigation],
+  );
+
+  const toggleRawMarkdown = useCallback(() => {
+    commitNavigation({
+      mode: 'doc',
+      docPath: activeDocPath,
+      anchor: undefined,
+      raw: !showRaw,
+    });
+  }, [activeDocPath, commitNavigation, showRaw]);
+
+  const openMatrix = useCallback(
+    (catId?: string) => {
+      commitNavigation({
+        mode: 'matrix',
+        matrixCategoryId: catId ?? matrixCategoryId,
+      });
+    },
+    [commitNavigation, matrixCategoryId],
+  );
+
+  const openGraph = useCallback(
+    (entityKey?: string) => {
+      commitNavigation({
+        mode: 'graph',
+        focusKey: entityKey || graphFocusKey || undefined,
+      });
+    },
+    [commitNavigation, graphFocusKey],
+  );
+
+  const openDiagnostics = useCallback(() => {
+    commitNavigation({ mode: 'diagnostics' });
+  }, [commitNavigation]);
 
   const inspectEntity = useCallback(
     (entityKey: string, opts?: { pin?: boolean; fromKey?: string; jumpToDef?: boolean }) => {
@@ -392,16 +828,15 @@ export function App() {
     [index, navigateToDoc],
   );
 
-  const openGraph = useCallback((entityKey: string) => {
-    setGraphFocusKey(entityKey);
-    setCenterMode('graph');
-    closeAllHovers();
-  }, [closeAllHovers]);
-
-  const highlightInDoc = useCallback((entityKey: string) => {
-    setCenterMode('doc');
-    setHighlightedEntityKey((prev) => (prev === entityKey ? null : entityKey));
-  }, []);
+  const highlightInDoc = useCallback(
+    (entityKey: string) => {
+      if (centerMode !== 'doc') {
+        commitNavigation({ mode: 'doc', docPath: activeDocPath, raw: false });
+      }
+      setHighlightedEntityKey((prev) => (prev === entityKey ? null : entityKey));
+    },
+    [activeDocPath, centerMode, commitNavigation],
+  );
 
   if (indexError) {
     return (
@@ -435,36 +870,53 @@ export function App() {
           </span>
         </div>
 
+        <div class="history-nav" role="group" aria-label="Navigation history">
+          <button
+            class="icon-btn history-btn"
+            disabled={!navMeta.canGoBack}
+            onClick={goBack}
+            title={navMeta.backLabel ? `Back to ${navMeta.backLabel} (Alt+←)` : 'Back (Alt+←)'}
+            aria-label={navMeta.backLabel ? `Back to ${navMeta.backLabel}` : 'Back'}
+          >
+            ←
+          </button>
+          <button
+            class="icon-btn history-btn"
+            disabled={!navMeta.canGoForward}
+            onClick={goForward}
+            title={
+              navMeta.forwardLabel
+                ? `Forward to ${navMeta.forwardLabel} (Alt+→)`
+                : 'Forward (Alt+→)'
+            }
+            aria-label={navMeta.forwardLabel ? `Forward to ${navMeta.forwardLabel}` : 'Forward'}
+          >
+            →
+          </button>
+        </div>
+
         <nav class="nav-pills" aria-label="Workspace mode">
           <button
             class={`nav-pill ${centerMode === 'doc' ? 'active' : ''}`}
-            onClick={() => setCenterMode('doc')}
+            onClick={() => commitNavigation({ mode: 'doc', docPath: activeDocPath, raw: false })}
           >
             Reader
           </button>
           <button
             class={`nav-pill ${centerMode === 'matrix' ? 'active' : ''}`}
-            onClick={() => setCenterMode('matrix')}
+            onClick={() => openMatrix()}
           >
             Categories
           </button>
           <button
             class={`nav-pill ${centerMode === 'graph' ? 'active' : ''}`}
-            onClick={() => {
-              if (!graphFocusKey) {
-                const firstGlobal = Object.values(index.entities).find(
-                  (e) => e.scope === 'global' && e.categoryId !== 'docs' && e.outgoingKeys.length > 0,
-                );
-                if (firstGlobal) setGraphFocusKey(firstGlobal.key);
-              }
-              setCenterMode('graph');
-            }}
+            onClick={() => openGraph()}
           >
             Graph
           </button>
           <button
             class={`nav-pill ${centerMode === 'diagnostics' ? 'active' : ''}`}
-            onClick={() => setCenterMode('diagnostics')}
+            onClick={openDiagnostics}
           >
             Diagnostics
             {diagTotal > 0 && <span class="badge-count badge-warn">{diagTotal}</span>}
@@ -525,11 +977,8 @@ export function App() {
             activeEntityKey={openCards[0]?.entityKey}
             onSelectDoc={(p) => navigateToDoc(p)}
             onInspectEntity={(k, opts) => inspectEntity(k, opts)}
-            onOpenCategoryMatrix={(catId) => {
-              setMatrixCategoryId(catId);
-              setCenterMode('matrix');
-            }}
-            onOpenDiagnostics={() => setCenterMode('diagnostics')}
+            onOpenCategoryMatrix={(catId) => openMatrix(catId)}
+            onOpenDiagnostics={openDiagnostics}
             onHoverEntity={handleHoverEntity}
             onHoverLeave={handleHoverLeave}
           />
@@ -542,6 +991,8 @@ export function App() {
               docPayload={docPayload}
               loading={docLoading}
               error={docError}
+              showRaw={showRaw}
+              onToggleRaw={toggleRawMarkdown}
               scrollTargetAnchor={scrollAnchor}
               onAnchorScrolled={() => setScrollAnchor(null)}
               highlightedEntityKey={highlightedEntityKey}
@@ -557,10 +1008,10 @@ export function App() {
             <CategoryMatrix
               index={index}
               selectedCategoryId={matrixCategoryId}
-              onSelectCategory={setMatrixCategoryId}
+              onSelectCategory={(catId) => openMatrix(catId)}
               onInspectEntity={(k) => inspectEntity(k, { pin: true })}
               onJumpToDef={navigateToDoc}
-              onOpenGraph={openGraph}
+              onOpenGraph={(k) => openGraph(k)}
               onHoverEntity={handleHoverEntity}
               onHoverLeave={handleHoverLeave}
             />
@@ -580,7 +1031,7 @@ export function App() {
             <EgoGraph
               index={index}
               focusKey={graphFocusKey}
-              onFocusEntity={setGraphFocusKey}
+              onFocusEntity={(k) => openGraph(k)}
               onInspectEntity={(k) => inspectEntity(k, { pin: true })}
               onJumpToDef={navigateToDoc}
               onHoverEntity={handleHoverEntity}
@@ -618,7 +1069,7 @@ export function App() {
             }}
             onJumpToDoc={navigateToDoc}
             onHighlightInDoc={highlightInDoc}
-            onOpenGraph={openGraph}
+            onOpenGraph={(k) => openGraph(k)}
             onHoverEntity={handleHoverEntity}
             onHoverLeave={handleHoverLeave}
           />
@@ -635,7 +1086,7 @@ export function App() {
         }
         onPinEntity={(k, fromKey) => inspectEntity(k, { pin: true, fromKey })}
         onJumpToDef={navigateToDoc}
-        onOpenGraph={openGraph}
+        onOpenGraph={(k) => openGraph(k)}
         onCloseAll={closeAllHovers}
       />
 

@@ -6,6 +6,8 @@ interface DocReaderProps {
   docPayload: RenderedDocPayload | null;
   loading: boolean;
   error: string | null;
+  showRaw: boolean;
+  onToggleRaw(): void;
   scrollTargetAnchor?: { anchor: string; nonce: number } | null;
   onAnchorScrolled(): void;
   highlightedEntityKey?: string | null;
@@ -21,6 +23,8 @@ export function DocReader({
   docPayload,
   loading,
   error,
+  showRaw,
+  onToggleRaw,
   scrollTargetAnchor,
   onAnchorScrolled,
   highlightedEntityKey,
@@ -30,7 +34,6 @@ export function DocReader({
   onClickEntity,
   onNavigateDoc,
 }: DocReaderProps) {
-  const [showRaw, setShowRaw] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [highlightTotal, setHighlightTotal] = useState(0);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -44,7 +47,7 @@ export function DocReader({
 
     const timer = setTimeout(() => {
       if (anchor === 'top') {
-        container.closest('.center-pane')?.scrollTo({ top: 0, behavior: 'smooth' });
+        container.closest('.center-pane')?.scrollTo({ top: 0, behavior: 'auto' });
         onAnchorScrolled();
         return;
       }
@@ -141,6 +144,17 @@ export function DocReader({
       if (targetDoc) {
         onNavigateDoc(targetDoc, targetHash);
       }
+      return;
+    }
+
+    const anchorLink = (ev.target as HTMLElement | null)?.closest<HTMLAnchorElement>('a[href^="#"]');
+    if (anchorLink && docPayload) {
+      const rawHref = anchorLink.getAttribute('href') ?? '';
+      const targetAnchor = rawHref.replace(/^#/, '');
+      if (targetAnchor && !/^(?:doc|mode)=/.test(targetAnchor)) {
+        ev.preventDefault();
+        onNavigateDoc(docPayload.doc.path, targetAnchor);
+      }
     }
   };
 
@@ -206,7 +220,7 @@ export function DocReader({
             <button
               class={`mini-btn ${showRaw ? 'primary' : ''}`}
               style={{ marginLeft: 'auto' }}
-              onClick={() => setShowRaw((v) => !v)}
+              onClick={onToggleRaw}
             >
               {showRaw ? 'Rendered' : 'Raw Markdown'}
             </button>
