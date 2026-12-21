@@ -1,13 +1,16 @@
 import { useMemo, useState } from 'preact/hooks';
 import type { CategoryRecord, EntityRecord, RefdocIndex } from '../../core/types.js';
 import { naturalCompare } from '../../core/utils.js';
+import { isNewTabModifier, type ModifierEventLike } from '../interactions.js';
 
 interface SidebarProps {
   index: RefdocIndex;
   activeDocPath: string;
   activeEntityKey?: string;
+  width?: number;
   onSelectDoc(docPath: string): void;
-  onInspectEntity(entityKey: string, opts?: { pin?: boolean; fromKey?: string }): void;
+  onOpenDocInNewTab(docPath: string): void;
+  onClickEntity(entityKey: string, ev?: ModifierEventLike): void;
   onOpenCategoryMatrix(categoryId: string): void;
   onOpenDiagnostics(): void;
   onHoverEntity(entityKey: string, anchorRect: DOMRect, depth: number): void;
@@ -58,8 +61,10 @@ export function Sidebar({
   index,
   activeDocPath,
   activeEntityKey,
+  width,
   onSelectDoc,
-  onInspectEntity,
+  onOpenDocInNewTab,
+  onClickEntity,
   onOpenCategoryMatrix,
   onOpenDiagnostics,
   onHoverEntity,
@@ -184,7 +189,19 @@ export function Sidebar({
         <button
           key={node.fullPath}
           class={`tree-file-btn ${active ? 'active' : ''}`}
-          onClick={() => onSelectDoc(node.fullPath)}
+          onClick={(e) => {
+            if (isNewTabModifier(e)) {
+              onOpenDocInNewTab(node.fullPath);
+            } else {
+              onSelectDoc(node.fullPath);
+            }
+          }}
+          onAuxClick={(e) => {
+            if (e.button === 1) {
+              e.preventDefault();
+              onOpenDocInNewTab(node.fullPath);
+            }
+          }}
           title={`${node.fullPath}\n${doc?.title ?? ''}`}
         >
           <span class="tree-file-name">{node.name}</span>
@@ -209,7 +226,16 @@ export function Sidebar({
       <div key={ent.key} style={indent > 0 ? { paddingLeft: `${indent * 14}px` } : undefined}>
         <div
           class={`entity-row ${activeEntityKey === ent.key ? 'selected' : ''}`}
-          onClick={() => onInspectEntity(ent.key)}
+          onMouseDown={(e) => {
+            if (e.shiftKey) e.preventDefault();
+          }}
+          onClick={(e) => onClickEntity(ent.key, e)}
+          onAuxClick={(e) => {
+            if (e.button === 1) {
+              e.preventDefault();
+              onClickEntity(ent.key, e);
+            }
+          }}
           onMouseEnter={(e) => {
             const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
             onHoverEntity(ent.key, rect, 0);
@@ -307,7 +333,7 @@ export function Sidebar({
   const diagCount = index.diagnostics.danglingKeys.length;
 
   return (
-    <aside class="left-sidebar">
+    <aside class="left-sidebar" style={width ? { width: `${width}px` } : undefined}>
       <div class="panel-tabs">
         <button
           class={`panel-tab ${tab === 'files' ? 'active' : ''}`}

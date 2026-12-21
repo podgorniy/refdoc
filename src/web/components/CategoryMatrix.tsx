@@ -1,13 +1,16 @@
 import { useMemo, useState } from 'preact/hooks';
 import type { EntityRecord, RefdocIndex } from '../../core/types.js';
 import { naturalCompare } from '../../core/utils.js';
+import { isNewTabModifier, type ModifierEventLike } from '../interactions.js';
 
 interface CategoryMatrixProps {
   index: RefdocIndex;
   selectedCategoryId: string;
   onSelectCategory(categoryId: string): void;
+  onClickEntity(entityKey: string, ev?: ModifierEventLike): void;
   onInspectEntity(entityKey: string): void;
   onJumpToDef(docPath: string, anchorId?: string): void;
+  onOpenDocInNewTab(docPath: string, anchorId?: string): void;
   onOpenGraph(entityKey: string): void;
   onHoverEntity(entityKey: string, rect: DOMRect, depth: number): void;
   onHoverLeave(depth: number): void;
@@ -17,8 +20,10 @@ export function CategoryMatrix({
   index,
   selectedCategoryId,
   onSelectCategory,
+  onClickEntity,
   onInspectEntity,
   onJumpToDef,
+  onOpenDocInNewTab,
   onOpenGraph,
   onHoverEntity,
   onHoverLeave,
@@ -157,7 +162,16 @@ export function CategoryMatrix({
                     <span
                       class="refdoc-ref"
                       style={{ '--ref-color': color } as unknown as Record<string, string>}
-                      onClick={() => onInspectEntity(ent.key)}
+                      onMouseDown={(e) => {
+                        if (e.shiftKey) e.preventDefault();
+                      }}
+                      onClick={(e) => onClickEntity(ent.key, e)}
+                      onAuxClick={(e) => {
+                        if (e.button === 1) {
+                          e.preventDefault();
+                          onClickEntity(ent.key, e);
+                        }
+                      }}
                       onMouseEnter={(e) =>
                         onHoverEntity(
                           ent.key,
@@ -193,7 +207,19 @@ export function CategoryMatrix({
                       <button
                         class="mini-btn"
                         style={{ fontFamily: 'var(--font-mono)', maxWidth: '150px', overflow: 'hidden', textOverflow: 'ellipsis' }}
-                        onClick={() => onJumpToDef(def.docPath, def.anchorId)}
+                        onClick={(e) => {
+                          if (isNewTabModifier(e)) {
+                            onOpenDocInNewTab(def.docPath, def.anchorId);
+                          } else {
+                            onJumpToDef(def.docPath, def.anchorId);
+                          }
+                        }}
+                        onAuxClick={(e) => {
+                          if (e.button === 1) {
+                            e.preventDefault();
+                            onOpenDocInNewTab(def.docPath, def.anchorId);
+                          }
+                        }}
                         title={`${def.docPath}:${def.line}`}
                       >
                         {def.docPath.split('/').pop()}:{def.line}
@@ -243,16 +269,20 @@ export function CategoryMatrix({
 
 interface DiagnosticsViewProps {
   index: RefdocIndex;
+  onClickEntity(entityKey: string, ev?: ModifierEventLike): void;
   onInspectEntity(entityKey: string): void;
   onJumpToDef(docPath: string, anchorId?: string): void;
+  onOpenDocInNewTab(docPath: string, anchorId?: string): void;
   onHoverEntity(entityKey: string, rect: DOMRect, depth: number): void;
   onHoverLeave(depth: number): void;
 }
 
 export function DiagnosticsView({
   index,
+  onClickEntity,
   onInspectEntity,
   onJumpToDef,
+  onOpenDocInNewTab,
   onHoverEntity,
   onHoverLeave,
 }: DiagnosticsViewProps) {
@@ -325,7 +355,16 @@ export function DiagnosticsView({
                     <span
                       class="refdoc-ref"
                       style={{ '--ref-color': color } as unknown as Record<string, string>}
-                      onClick={() => onInspectEntity(k)}
+                      onMouseDown={(e) => {
+                        if (e.shiftKey) e.preventDefault();
+                      }}
+                      onClick={(e) => onClickEntity(k, e)}
+                      onAuxClick={(e) => {
+                        if (e.button === 1) {
+                          e.preventDefault();
+                          onClickEntity(k, e);
+                        }
+                      }}
                       onMouseEnter={(e) =>
                         onHoverEntity(k, (e.currentTarget as HTMLElement).getBoundingClientRect(), 0)
                       }
@@ -369,7 +408,19 @@ export function DiagnosticsView({
                             key={`${d.docPath}:${d.line}:${i}`}
                             class="mini-btn"
                             style={{ fontFamily: 'var(--font-mono)' }}
-                            onClick={() => onJumpToDef(d.docPath, d.anchorId)}
+                            onClick={(e) => {
+                              if (isNewTabModifier(e)) {
+                                onOpenDocInNewTab(d.docPath, d.anchorId);
+                              } else {
+                                onJumpToDef(d.docPath, d.anchorId);
+                              }
+                            }}
+                            onAuxClick={(e) => {
+                              if (e.button === 1) {
+                                e.preventDefault();
+                                onOpenDocInNewTab(d.docPath, d.anchorId);
+                              }
+                            }}
                           >
                             {d.docPath}:{d.line}
                           </button>

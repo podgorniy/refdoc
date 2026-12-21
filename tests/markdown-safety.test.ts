@@ -97,3 +97,19 @@ test('markdown links, reference links, checkboxes, footnotes, URLs, and code fen
     },
   );
 });
+
+test('relative markdown doc links preserve hash anchors in rewritten href', () => {
+  withTempDocs(
+    {
+      'a.md': '# Doc A\n\nSee [Model section](./b.md#details) and [plain](./b.md).\n',
+      'b.md': '# Doc B\n\n## Details\n\nContent here.\n',
+    },
+    (dir) => {
+      const cfg = resolveConfig([dir]);
+      const { renderedDocs } = buildIndex(cfg);
+      const html = renderedDocs['a.md'].html;
+      assert.match(html, /href="#doc=b\.md(?:&amp;|&#x26;)anchor=details"/);
+      assert.match(html, /href="#doc=b\.md"/);
+    },
+  );
+});

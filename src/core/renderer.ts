@@ -129,7 +129,9 @@ function createRemarkRefdocPlugin(getOpts: () => RenderOptions) {
             hProps['data-doc-link'] = rel.docPath;
             if (rel.hash) hProps['data-doc-hash'] = rel.hash;
             hProps.className = ['refdoc-doc-link'];
-            link.url = `#doc=${encodeURIComponent(rel.docPath)}`;
+            link.url = rel.hash
+              ? `#doc=${encodeURIComponent(rel.docPath)}&anchor=${encodeURIComponent(rel.hash)}`
+              : `#doc=${encodeURIComponent(rel.docPath)}`;
           } else if (/^https?:\/\//i.test(link.url)) {
             hProps.target = '_blank';
             hProps.rel = 'noopener noreferrer';

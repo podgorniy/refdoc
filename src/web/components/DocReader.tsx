@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { RefdocIndex, RenderedDocPayload } from '../../core/types.js';
+import { isNewTabModifier, type ModifierEventLike } from '../interactions.js';
 
 interface DocReaderProps {
   index: RefdocIndex;
@@ -14,8 +15,10 @@ interface DocReaderProps {
   onClearHighlight(): void;
   onHoverEntity(entityKey: string, rect: DOMRect, depth: number): void;
   onHoverLeave(depth: number): void;
-  onClickEntity(entityKey: string, opts?: { jumpToDef?: boolean; pin?: boolean }): void;
+  onClickEntity(entityKey: string, ev?: ModifierEventLike): void;
+  onInspectEntity(entityKey: string, opts?: { pin?: boolean }): void;
   onNavigateDoc(docPath: string, anchor?: string): void;
+  onOpenDocInNewTab(docPath: string, anchor?: string): void;
 }
 
 export function DocReader({
@@ -32,7 +35,9 @@ export function DocReader({
   onHoverEntity,
   onHoverLeave,
   onClickEntity,
+  onInspectEntity,
   onNavigateDoc,
+  onOpenDocInNewTab,
 }: DocReaderProps) {
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [highlightTotal, setHighlightTotal] = useState(0);
@@ -47,7 +52,9 @@ export function DocReader({
 
     const timer = setTimeout(() => {
       if (anchor === 'top') {
-        container.closest('.center-pane')?.scrollTo({ top: 0, behavior: 'auto' });
+        if (!highlightedEntityKey) {
+          container.closest('.center-pane')?.scrollTo({ top: 0, behavior: 'auto' });
+        }
         onAnchorScrolled();
         return;
       }
@@ -122,16 +129,59 @@ export function DocReader({
     onHoverLeave(0);
   };
 
+  const handleMouseDown = (ev: MouseEvent) => {
+    if (!ev.shiftKey) return;
+    const refEl = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.refdoc-ref');
+    if (refEl) {
+      // Prevent browser range text selection on Shift+Click
+      ev.preventDefault();
+    }
+  };
+
+  const handleAuxClick = (ev: MouseEvent) => {
+    if (ev.button !== 1) return;
+    const refEl = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.refdoc-ref');
+    if (refEl) {
+      ev.preventDefault();
+      const key = refEl.dataset.refKey;
+      if (key) onClickEntity(key, ev);
+      return;
+    }
+
+    const docLink = (ev.target as HTMLElement | null)?.closest<HTMLElement>('a[data-doc-link]');
+    if (docLink && docLink.dataset.docLink) {
+      ev.preventDefault();
+      onOpenDocInNewTab(docLink.dataset.docLink, docLink.dataset.docHash);
+      return;
+    }
+
+    const anchorLink = (ev.target as HTMLElement | null)?.closest<HTMLAnchorElement>('a[href^="#"]');
+    if (anchorLink && docPayload) {
+      const rawHref = anchorLink.getAttribute('href') ?? '';
+      const targetAnchor = rawHref.replace(/^#/, '');
+      if (targetAnchor && !/^(?:doc|mode)=/.test(targetAnchor)) {
+        ev.preventDefault();
+        onOpenDocInNewTab(docPayload.doc.path, targetAnchor);
+      }
+    }
+  };
+
+  const handleKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    const refEl = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.refdoc-ref');
+    if (refEl && refEl.dataset.refKey) {
+      ev.preventDefault();
+      onClickEntity(refEl.dataset.refKey, ev);
+    }
+  };
+
   const handleClick = (ev: MouseEvent) => {
     const refEl = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.refdoc-ref');
     if (refEl) {
       ev.preventDefault();
       const key = refEl.dataset.refKey;
       if (key) {
-        onClickEntity(key, {
-          jumpToDef: ev.shiftKey,
-          pin: ev.metaKey || ev.ctrlKey,
-        });
+        onClickEntity(key, ev);
       }
       return;
     }
@@ -142,7 +192,11 @@ export function DocReader({
       const targetDoc = docLink.dataset.docLink;
       const targetHash = docLink.dataset.docHash;
       if (targetDoc) {
-        onNavigateDoc(targetDoc, targetHash);
+        if (isNewTabModifier(ev)) {
+          onOpenDocInNewTab(targetDoc, targetHash);
+        } else {
+          onNavigateDoc(targetDoc, targetHash);
+        }
       }
       return;
     }
@@ -153,7 +207,11 @@ export function DocReader({
       const targetAnchor = rawHref.replace(/^#/, '');
       if (targetAnchor && !/^(?:doc|mode)=/.test(targetAnchor)) {
         ev.preventDefault();
-        onNavigateDoc(docPayload.doc.path, targetAnchor);
+        if (isNewTabModifier(ev)) {
+          onOpenDocInNewTab(docPayload.doc.path, targetAnchor);
+        } else {
+          onNavigateDoc(docPayload.doc.path, targetAnchor);
+        }
       }
     }
   };
@@ -199,7 +257,7 @@ export function DocReader({
           )}
           <button
             class="mini-btn primary"
-            onClick={() => onClickEntity(highlightedEntity.key, { pin: true })}
+            onClick={() => onInspectEntity(highlightedEntity.key, { pin: true })}
           >
             Inspect
           </button>
@@ -244,7 +302,10 @@ export function DocReader({
             class="markdown-body"
             onMouseOver={handleMouseOver}
             onMouseOut={handleMouseOut}
+            onMouseDown={handleMouseDown}
             onClick={handleClick}
+            onAuxClick={handleAuxClick}
+            onKeyDown={handleKeyDown}
             dangerouslySetInnerHTML={{ __html: docPayload.html }}
           />
         )}

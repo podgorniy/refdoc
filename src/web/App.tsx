@@ -19,6 +19,12 @@ import {
   parseHash,
   serializeLocationHash,
 } from './history.js';
+import {
+  buildDocTabUrl,
+  buildEntityTabUrl,
+  ModifierEventLike,
+  resolveRefClickAction,
+} from './interactions.js';
 import { Sidebar } from './components/Sidebar.js';
 import { DocReader } from './components/DocReader.js';
 import { HoverLayer, HoverPopoverStack } from './components/HoverPopoverStack.js';
@@ -86,8 +92,99 @@ export function App() {
   const [trail, setTrail] = useState<string[]>([]);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [showLeft, setShowLeft] = useState(true);
-  const [showRight, setShowRight] = useState(true);
+  const [showLeft, setShowLeft] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('refdoc-show-left');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [showRight, setShowRight] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('refdoc-show-right');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [leftWidth, setLeftWidth] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('refdoc-left-width'));
+      return Number.isFinite(n) && n >= 200 && n <= 480 ? n : 280;
+    } catch {
+      return 280;
+    }
+  });
+  const [rightWidth, setRightWidth] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('refdoc-right-width'));
+      return Number.isFinite(n) && n >= 280 && n <= 640 ? n : 400;
+    } catch {
+      return 400;
+    }
+  });
+
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToastMessage(message);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 3200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('refdoc-show-left', showLeft ? '1' : '0');
+      localStorage.setItem('refdoc-show-right', showRight ? '1' : '0');
+      localStorage.setItem('refdoc-left-width', String(leftWidth));
+      localStorage.setItem('refdoc-right-width', String(rightWidth));
+    } catch {
+      // ignore storage errors
+    }
+  }, [showLeft, showRight, leftWidth, rightWidth]);
+
+  const startResize = useCallback(
+    (side: 'left' | 'right', ev: MouseEvent) => {
+      ev.preventDefault();
+      const startX = ev.clientX;
+      const startW = side === 'left' ? leftWidth : rightWidth;
+      document.body.classList.add('resizing-panes');
+
+      const onMove = (moveEv: MouseEvent) => {
+        const delta = moveEv.clientX - startX;
+        if (side === 'left') {
+          setLeftWidth(Math.max(200, Math.min(480, Math.round(startW + delta))));
+        } else {
+          setRightWidth(Math.max(280, Math.min(640, Math.round(startW - delta))));
+        }
+      };
+
+      const onUp = () => {
+        document.body.classList.remove('resizing-panes');
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    },
+    [leftWidth, rightWidth],
+  );
 
   // Synchronized browser + in-app navigation history
   const navStackRef = useRef<NavHistoryEntry[]>([]);
@@ -838,6 +935,56 @@ export function App() {
     [activeDocPath, centerMode, commitNavigation],
   );
 
+  const openDocInNewTab = useCallback((docPath: string, anchorId?: string) => {
+    const url = buildDocTabUrl(docPath, anchorId, window.location.href);
+    window.open(url, '_blank', 'noopener');
+  }, []);
+
+  const jumpToDocAndHighlight = useCallback(
+    (docPath: string, entityKey: string) => {
+      commitNavigation({ mode: 'doc', docPath, raw: false });
+      setHighlightedEntityKey(entityKey);
+    },
+    [commitNavigation],
+  );
+
+  const handleReferenceClick = useCallback(
+    (entityKey: string, ev?: ModifierEventLike, opts?: { fromKey?: string; pin?: boolean }) => {
+      if (!index) return;
+      const ent = index.entities[entityKey];
+      if (!ent) return;
+
+      const action = resolveRefClickAction(ev);
+      closeAllHovers();
+
+      if (action === 'open-source-new-tab') {
+        if (!ent.definitions[0]) {
+          showToast(`No definition to go to for ${ent.displayId}`);
+        }
+        const url = buildEntityTabUrl(ent, window.location.href);
+        window.open(url, '_blank', 'noopener');
+        return;
+      }
+
+      if (action === 'open-sidebar') {
+        inspectEntity(entityKey, { fromKey: opts?.fromKey, pin: opts?.pin });
+        return;
+      }
+
+      if (ent.definitions[0]) {
+        navigateToDoc(ent.definitions[0].docPath, ent.definitions[0].anchorId);
+      } else {
+        showToast(`No definition to go to for ${ent.displayId}`);
+        inspectEntity(entityKey, { fromKey: opts?.fromKey });
+      }
+    },
+    [closeAllHovers, index, inspectEntity, navigateToDoc, showToast],
+  );
+
+  const setAllCardsCollapsed = useCallback((collapsed: boolean) => {
+    setOpenCards((prev) => prev.map((c) => ({ ...c, collapsed })));
+  }, []);
+
   if (indexError) {
     return (
       <div class="empty-state" style={{ marginTop: '80px', color: 'var(--danger)' }}>
@@ -971,17 +1118,28 @@ export function App() {
 
       <div class="workspace">
         {showLeft && (
-          <Sidebar
-            index={index}
-            activeDocPath={activeDocPath}
-            activeEntityKey={openCards[0]?.entityKey}
-            onSelectDoc={(p) => navigateToDoc(p)}
-            onInspectEntity={(k, opts) => inspectEntity(k, opts)}
-            onOpenCategoryMatrix={(catId) => openMatrix(catId)}
-            onOpenDiagnostics={openDiagnostics}
-            onHoverEntity={handleHoverEntity}
-            onHoverLeave={handleHoverLeave}
-          />
+          <>
+            <Sidebar
+              index={index}
+              activeDocPath={activeDocPath}
+              activeEntityKey={openCards[0]?.entityKey}
+              width={leftWidth}
+              onSelectDoc={(p) => navigateToDoc(p)}
+              onOpenDocInNewTab={openDocInNewTab}
+              onClickEntity={(k, ev) => handleReferenceClick(k, ev)}
+              onOpenCategoryMatrix={(catId) => openMatrix(catId)}
+              onOpenDiagnostics={openDiagnostics}
+              onHoverEntity={handleHoverEntity}
+              onHoverLeave={handleHoverLeave}
+            />
+            <div
+              class="pane-resizer"
+              onMouseDown={(e) => startResize('left', e)}
+              title="Drag to resize left sidebar"
+              role="separator"
+              aria-orientation="vertical"
+            />
+          </>
         )}
 
         <main class="center-pane" ref={centerPaneRef}>
@@ -999,8 +1157,10 @@ export function App() {
               onClearHighlight={() => setHighlightedEntityKey(null)}
               onHoverEntity={handleHoverEntity}
               onHoverLeave={handleHoverLeave}
-              onClickEntity={(k, opts) => inspectEntity(k, opts)}
+              onClickEntity={(k, ev) => handleReferenceClick(k, ev)}
+              onInspectEntity={(k, opts) => inspectEntity(k, opts)}
               onNavigateDoc={navigateToDoc}
+              onOpenDocInNewTab={openDocInNewTab}
             />
           )}
 
@@ -1009,8 +1169,10 @@ export function App() {
               index={index}
               selectedCategoryId={matrixCategoryId}
               onSelectCategory={(catId) => openMatrix(catId)}
+              onClickEntity={(k, ev) => handleReferenceClick(k, ev)}
               onInspectEntity={(k) => inspectEntity(k, { pin: true })}
               onJumpToDef={navigateToDoc}
+              onOpenDocInNewTab={openDocInNewTab}
               onOpenGraph={(k) => openGraph(k)}
               onHoverEntity={handleHoverEntity}
               onHoverLeave={handleHoverLeave}
@@ -1020,8 +1182,10 @@ export function App() {
           {centerMode === 'diagnostics' && (
             <DiagnosticsView
               index={index}
+              onClickEntity={(k, ev) => handleReferenceClick(k, ev)}
               onInspectEntity={(k) => inspectEntity(k, { pin: true })}
               onJumpToDef={navigateToDoc}
+              onOpenDocInNewTab={openDocInNewTab}
               onHoverEntity={handleHoverEntity}
               onHoverLeave={handleHoverLeave}
             />
@@ -1041,38 +1205,52 @@ export function App() {
         </main>
 
         {showRight && (
-          <ReferenceStack
-            index={index}
-            activeDoc={activeDoc}
-            cards={openCards}
-            trail={trail}
-            activeTab={rightTab}
-            onTabChange={setRightTab}
-            onDigInto={(k, fromKey) => inspectEntity(k, { fromKey })}
-            onTogglePin={(k) =>
-              setOpenCards((prev) =>
-                prev.map((c) => (c.entityKey === k ? { ...c, pinned: !c.pinned } : c)),
-              )
-            }
-            onToggleCollapse={(k) =>
-              setOpenCards((prev) =>
-                prev.map((c) => (c.entityKey === k ? { ...c, collapsed: !c.collapsed } : c)),
-              )
-            }
-            onCloseCard={(k) =>
-              setOpenCards((prev) => prev.filter((c) => c.entityKey !== k))
-            }
-            onClearUnpinned={() => setOpenCards((prev) => prev.filter((c) => c.pinned))}
-            onClearAll={() => {
-              setOpenCards([]);
-              setTrail([]);
-            }}
-            onJumpToDoc={navigateToDoc}
-            onHighlightInDoc={highlightInDoc}
-            onOpenGraph={(k) => openGraph(k)}
-            onHoverEntity={handleHoverEntity}
-            onHoverLeave={handleHoverLeave}
-          />
+          <>
+            <div
+              class="pane-resizer"
+              onMouseDown={(e) => startResize('right', e)}
+              title="Drag to resize right sidebar"
+              role="separator"
+              aria-orientation="vertical"
+            />
+            <ReferenceStack
+              index={index}
+              activeDoc={activeDoc}
+              cards={openCards}
+              trail={trail}
+              activeTab={rightTab}
+              width={rightWidth}
+              onTabChange={setRightTab}
+              onClickEntity={(k, ev, fromKey) => handleReferenceClick(k, ev, { fromKey })}
+              onDigInto={(k, fromKey) => inspectEntity(k, { fromKey })}
+              onTogglePin={(k) =>
+                setOpenCards((prev) =>
+                  prev.map((c) => (c.entityKey === k ? { ...c, pinned: !c.pinned } : c)),
+                )
+              }
+              onToggleCollapse={(k) =>
+                setOpenCards((prev) =>
+                  prev.map((c) => (c.entityKey === k ? { ...c, collapsed: !c.collapsed } : c)),
+                )
+              }
+              onSetAllCardsCollapsed={setAllCardsCollapsed}
+              onCloseCard={(k) =>
+                setOpenCards((prev) => prev.filter((c) => c.entityKey !== k))
+              }
+              onClearUnpinned={() => setOpenCards((prev) => prev.filter((c) => c.pinned))}
+              onClearAll={() => {
+                setOpenCards([]);
+                setTrail([]);
+              }}
+              onJumpToDoc={navigateToDoc}
+              onOpenDocInNewTab={openDocInNewTab}
+              onJumpToDocAndHighlight={jumpToDocAndHighlight}
+              onHighlightInDoc={highlightInDoc}
+              onOpenGraph={(k) => openGraph(k)}
+              onHoverEntity={handleHoverEntity}
+              onHoverLeave={handleHoverLeave}
+            />
+          </>
         )}
       </div>
 
@@ -1084,8 +1262,10 @@ export function App() {
         onSpawnChild={(childKey, rect, parentDepth) =>
           handleHoverEntity(childKey, rect, parentDepth + 1)
         }
+        onClickEntity={(k, ev, fromKey) => handleReferenceClick(k, ev, { fromKey })}
         onPinEntity={(k, fromKey) => inspectEntity(k, { pin: true, fromKey })}
         onJumpToDef={navigateToDoc}
+        onOpenDocInNewTab={openDocInNewTab}
         onOpenGraph={(k) => openGraph(k)}
         onCloseAll={closeAllHovers}
       />
@@ -1097,6 +1277,19 @@ export function App() {
         onSelectDoc={navigateToDoc}
         onInspectEntity={(k, opts) => inspectEntity(k, opts)}
       />
+
+      {toastMessage && (
+        <div class="toast-notice" role="status" aria-live="polite">
+          <span>{toastMessage}</span>
+          <button
+            class="toast-close"
+            onClick={() => setToastMessage(null)}
+            aria-label="Dismiss notification"
+          >
+            ✕
+          </button>
+        </div>
+      )}
     </div>
   );
 }

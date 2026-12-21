@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import type { RefdocIndex } from '../../core/types.js';
+import { getModKeySymbol, isNewTabModifier, type ModifierEventLike } from '../interactions.js';
 
 export interface HoverLayer {
   entityKey: string;
@@ -20,8 +21,10 @@ interface HoverPopoverStackProps {
   onKeepAlive(depth: number): void;
   onLeaveLayer(depth: number): void;
   onSpawnChild(entityKey: string, rect: DOMRect, parentDepth: number): void;
+  onClickEntity(entityKey: string, ev?: ModifierEventLike, fromKey?: string): void;
   onPinEntity(entityKey: string, fromKey?: string): void;
   onJumpToDef(docPath: string, anchorId?: string): void;
+  onOpenDocInNewTab(docPath: string, anchorId?: string): void;
   onOpenGraph(entityKey: string): void;
   onCloseAll(): void;
 }
@@ -75,8 +78,10 @@ function SingleHoverCard({
   onKeepAlive,
   onLeaveLayer,
   onSpawnChild,
+  onClickEntity,
   onPinEntity,
   onJumpToDef,
+  onOpenDocInNewTab,
   onOpenGraph,
   onCloseAll,
 }: {
@@ -85,8 +90,10 @@ function SingleHoverCard({
   onKeepAlive(depth: number): void;
   onLeaveLayer(depth: number): void;
   onSpawnChild(entityKey: string, rect: DOMRect, parentDepth: number): void;
+  onClickEntity(entityKey: string, ev?: ModifierEventLike, fromKey?: string): void;
   onPinEntity(entityKey: string, fromKey?: string): void;
   onJumpToDef(docPath: string, anchorId?: string): void;
+  onOpenDocInNewTab(docPath: string, anchorId?: string): void;
   onOpenGraph(entityKey: string): void;
   onCloseAll(): void;
 }) {
@@ -116,13 +123,36 @@ function SingleHoverCard({
     }
   };
 
+  const handleBodyMouseDown = (ev: MouseEvent) => {
+    if (!ev.shiftKey) return;
+    const refEl = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.refdoc-ref');
+    if (refEl) ev.preventDefault();
+  };
+
+  const handleBodyAuxClick = (ev: MouseEvent) => {
+    if (ev.button !== 1) return;
+    const refEl = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.refdoc-ref');
+    if (refEl && refEl.dataset.refKey) {
+      ev.preventDefault();
+      onClickEntity(refEl.dataset.refKey, ev, ent.key);
+      onCloseAll();
+      return;
+    }
+    const docLink = (ev.target as HTMLElement | null)?.closest<HTMLElement>('a[data-doc-link]');
+    if (docLink && docLink.dataset.docLink) {
+      ev.preventDefault();
+      onOpenDocInNewTab(docLink.dataset.docLink, docLink.dataset.docHash);
+      onCloseAll();
+    }
+  };
+
   const handleBodyClick = (ev: MouseEvent) => {
     const refEl = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.refdoc-ref');
     if (refEl) {
       ev.preventDefault();
       const childKey = refEl.dataset.refKey;
       if (childKey) {
-        onPinEntity(childKey, ent.key);
+        onClickEntity(childKey, ev, ent.key);
         onCloseAll();
       }
       return;
@@ -130,7 +160,11 @@ function SingleHoverCard({
     const docLink = (ev.target as HTMLElement | null)?.closest<HTMLElement>('a[data-doc-link]');
     if (docLink && docLink.dataset.docLink) {
       ev.preventDefault();
-      onJumpToDef(docLink.dataset.docLink, docLink.dataset.docHash);
+      if (isNewTabModifier(ev)) {
+        onOpenDocInNewTab(docLink.dataset.docLink, docLink.dataset.docHash);
+      } else {
+        onJumpToDef(docLink.dataset.docLink, docLink.dataset.docHash);
+      }
       onCloseAll();
     }
   };
@@ -152,9 +186,16 @@ function SingleHoverCard({
           <>
             <button
               class="mini-btn"
-              onClick={() => {
-                onPinEntity(parentEnt.key);
+              onClick={(e) => {
+                onClickEntity(parentEnt.key, e, ent.key);
                 onCloseAll();
+              }}
+              onAuxClick={(e) => {
+                if (e.button === 1) {
+                  e.preventDefault();
+                  onClickEntity(parentEnt.key, e, ent.key);
+                  onCloseAll();
+                }
               }}
               title={`Parent: ${parentEnt.displayId}`}
             >
@@ -198,9 +239,20 @@ function SingleHoverCard({
           {activeDef && (
             <button
               class="mini-btn"
-              onClick={() => {
-                onJumpToDef(activeDef.docPath, activeDef.anchorId);
+              onClick={(e) => {
+                if (isNewTabModifier(e)) {
+                  onOpenDocInNewTab(activeDef.docPath, activeDef.anchorId);
+                } else {
+                  onJumpToDef(activeDef.docPath, activeDef.anchorId);
+                }
                 onCloseAll();
+              }}
+              onAuxClick={(e) => {
+                if (e.button === 1) {
+                  e.preventDefault();
+                  onOpenDocInNewTab(activeDef.docPath, activeDef.anchorId);
+                  onCloseAll();
+                }
               }}
               title={`Jump to ${activeDef.docPath}:${activeDef.line}`}
             >
@@ -214,7 +266,9 @@ function SingleHoverCard({
         class="popover-body"
         onMouseOver={handleBodyMouseOver}
         onMouseOut={handleBodyMouseOut}
+        onMouseDown={handleBodyMouseDown}
         onClick={handleBodyClick}
+        onAuxClick={handleBodyAuxClick}
       >
         {ent.definitions.length > 1 && (
           <div class="def-tabs">
@@ -267,6 +321,9 @@ function SingleHoverCard({
           {ent.outgoingKeys.length > 0 ? ` · ${ent.outgoingKeys.length} uses` : ''}
         </span>
       </div>
+      <div class="popover-hint">
+        Click: source · {getModKeySymbol()}Click: new tab · ⇧Click: sidebar
+      </div>
     </div>
   );
 }
@@ -283,8 +340,10 @@ export function HoverPopoverStack(props: HoverPopoverStackProps) {
           onKeepAlive={props.onKeepAlive}
           onLeaveLayer={props.onLeaveLayer}
           onSpawnChild={props.onSpawnChild}
+          onClickEntity={props.onClickEntity}
           onPinEntity={props.onPinEntity}
           onJumpToDef={props.onJumpToDef}
+          onOpenDocInNewTab={props.onOpenDocInNewTab}
           onOpenGraph={props.onOpenGraph}
           onCloseAll={props.onCloseAll}
         />
