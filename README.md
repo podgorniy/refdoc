@@ -71,6 +71,7 @@ refdoc init [paths...]
 - **Recursive hover previews** — hover any ID to preview its formatted definition; hover IDs *inside* the preview to dig deeper through chained popovers.
 - **Multi-reference stack & grounding trail** — keep multiple references open simultaneously, pin cards, follow grounding breadcrumbs, and inspect usages/backlinks.
 - **Category Explorer Matrix, Grounding Ego-Graph, `⌘K` Command Palette, Occurrence Highlighter, & Doc Diagnostics** (undefined/dangling, orphan, and multi-defined IDs).
+- **Optional Stateful Sidecar Q&A (`<stem>.answers.json`)** — place a v1 `.answers.json` sidecar next to any markdown file to render interactive Yes/No, single-choice, and multi-select questions (with full cross-reference hover previews inside prompts and options) both inline and in the right-hand `Questions` tab. Write-back is strictly opt-in via `answers.writablePaths` or `--writable <prefix>`.
 
 ## Custom Configuration (`refdoc.config.json`)
 
@@ -99,6 +100,10 @@ Place a `refdoc.config.json` (or `.refdocrc.json`) in your project root, or pass
       "color": "#8b5cf6",
       "scope": "global"
     }
-  ]
+  ],
+  "answers": {
+    "enabled": true,
+    "writablePaths": ["open/"]
+  }
 }
 ```

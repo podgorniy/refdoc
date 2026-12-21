@@ -2,8 +2,8 @@
 
 
 // src/cli/index.ts
-import fs5 from "node:fs";
-import path6 from "node:path";
+import fs6 from "node:fs";
+import path7 from "node:path";
 
 // src/core/config.ts
 import fs from "node:fs";
@@ -217,6 +217,13 @@ function resolveConfig(cliRoots, options = {}) {
     autodetect: {
       ...fileConfig.autodetect,
       ...options.overrides?.autodetect
+    },
+    answers: {
+      enabled: options.overrides?.answers?.enabled ?? fileConfig.answers?.enabled ?? true,
+      writablePaths: [
+        ...fileConfig.answers?.writablePaths ?? [],
+        ...options.overrides?.answers?.writablePaths ?? []
+      ]
     }
   };
   let roots;
@@ -235,6 +242,7 @@ function resolveConfig(cliRoots, options = {}) {
   const defaultTitle = roots.length === 1 ? path.basename(roots[0]) : path.basename(commonAncestor(roots)) || "refdoc";
   return {
     roots,
+    configDir,
     ignore: [...DEFAULT_IGNORES, ...merged.ignore ?? []],
     autodetect: {
       dashed: merged.autodetect?.dashed ?? true,
@@ -247,7 +255,11 @@ function resolveConfig(cliRoots, options = {}) {
     excludeIds,
     authorityPaths: merged.authorityPaths ?? [],
     categories,
-    title: merged.title ?? defaultTitle
+    title: merged.title ?? defaultTitle,
+    answers: {
+      enabled: merged.answers?.enabled ?? true,
+      writablePaths: [...new Set((merged.answers?.writablePaths ?? []).filter(Boolean))]
+    }
   };
 }
 function commonAncestor(paths) {
@@ -1455,6 +1467,383 @@ function renderMarkdownToHtml(markdown, opts) {
   }
 }
 
+// src/core/answers.ts
+import fs3 from "node:fs";
+import path4 from "node:path";
+var MD_EXT_RE = /\.(md|mdx|markdown)$/i;
+var ID_RE = /^[a-z0-9][a-z0-9._-]*$/;
+var VALID_TYPES = /* @__PURE__ */ new Set(["yesno", "choice", "multi"]);
+var VALID_STATUSES = /* @__PURE__ */ new Set(["open", "draft", "answered", "consumed"]);
+var RevisionConflictError = class extends Error {
+  code = "CONFLICT";
+  expectedRevision;
+  actualRevision;
+  latest;
+  constructor(expectedRevision, latest) {
+    super(`Revision conflict: expected ${expectedRevision}, found ${latest.revision}`);
+    this.name = "RevisionConflictError";
+    this.expectedRevision = expectedRevision;
+    this.actualRevision = latest.revision;
+    this.latest = latest;
+  }
+};
+var AnswerValidationError = class extends Error {
+  code;
+  details;
+  constructor(message, code = "INVALID_ANSWER", details) {
+    super(message);
+    this.name = "AnswerValidationError";
+    this.code = code;
+    this.details = details;
+  }
+};
+function sidecarPathForDoc(absDocPath) {
+  if (MD_EXT_RE.test(absDocPath)) {
+    return absDocPath.replace(MD_EXT_RE, ".answers.json");
+  }
+  return `${absDocPath}.answers.json`;
+}
+function matchesWritablePrefix(candidateRel, writablePaths) {
+  const cleanRel = normalizePosixPath(candidateRel).replace(/^\.\//, "");
+  if (!cleanRel || cleanRel.startsWith("..")) return false;
+  for (const rawPrefix of writablePaths) {
+    const prefix = normalizePosixPath(rawPrefix).replace(/^\.\//, "").replace(/\/+$/, "");
+    if (!prefix || prefix === ".") return true;
+    if (cleanRel === prefix || cleanRel.startsWith(`${prefix}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+function isPathWritable(relPath, writablePaths, absDocPath, configDir) {
+  if (!writablePaths || writablePaths.length === 0) return false;
+  if (matchesWritablePrefix(relPath, writablePaths)) return true;
+  if (absDocPath && configDir) {
+    const relFromConfig = path4.relative(configDir, absDocPath);
+    if (relFromConfig && !path4.isAbsolute(relFromConfig) && !relFromConfig.startsWith("..")) {
+      return matchesWritablePrefix(relFromConfig, writablePaths);
+    }
+  }
+  return false;
+}
+function normalizeOption(raw) {
+  if (typeof raw === "string" && raw.trim()) {
+    const v = raw.trim();
+    return { value: v, label: v };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw;
+  const value = typeof obj.value === "string" ? obj.value.trim() : String(obj.value ?? "").trim();
+  if (!value) return null;
+  const label = typeof obj.label === "string" && obj.label.trim() ? obj.label.trim() : value;
+  const detail = typeof obj.detail === "string" && obj.detail.trim() ? obj.detail.trim() : void 0;
+  const recommended = Boolean(obj.recommended);
+  return {
+    value,
+    label,
+    ...detail ? { detail } : {},
+    ...recommended ? { recommended: true } : {}
+  };
+}
+function normalizeQuestion(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw;
+  const id = typeof obj.id === "string" ? obj.id.trim() : "";
+  const prompt = typeof obj.prompt === "string" ? obj.prompt.trim() : "";
+  const rawType = typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "yesno";
+  if (!ID_RE.test(id) || !prompt || !VALID_TYPES.has(rawType)) {
+    return null;
+  }
+  const type = rawType;
+  const required = obj.required === void 0 ? true : Boolean(obj.required);
+  const context = typeof obj.context === "string" && obj.context.trim() ? obj.context.trim() : void 0;
+  const anchor = typeof obj.anchor === "string" && obj.anchor.trim() ? obj.anchor.trim() : void 0;
+  let options;
+  if (type === "yesno" && (!Array.isArray(obj.options) || obj.options.length === 0)) {
+    options = [
+      { value: "yes", label: "Yes" },
+      { value: "no", label: "No" }
+    ];
+  } else if (Array.isArray(obj.options)) {
+    const parsedOpts = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const o of obj.options) {
+      const norm = normalizeOption(o);
+      if (!norm || seen.has(norm.value)) return null;
+      seen.add(norm.value);
+      parsedOpts.push(norm);
+    }
+    if (parsedOpts.length === 0) return null;
+    options = parsedOpts;
+  } else {
+    return null;
+  }
+  const optValues = new Set(options.map((o) => o.value));
+  if (type === "yesno" && !(optValues.size === 2 && optValues.has("yes") && optValues.has("no"))) {
+    return null;
+  }
+  let defaultVal;
+  if (obj.default !== void 0 && obj.default !== null) {
+    if (type === "multi") {
+      const arr = Array.isArray(obj.default) ? obj.default.map(String) : [String(obj.default)];
+      if (arr.every((v) => optValues.has(v))) {
+        defaultVal = [...new Set(arr)];
+      }
+    } else {
+      let v = type === "yesno" ? String(obj.default).trim().toLowerCase() : String(obj.default).trim();
+      if (type === "yesno") {
+        if (v === "true" || v === "y" || v === "1") v = "yes";
+        else if (v === "false" || v === "n" || v === "0") v = "no";
+      }
+      if (optValues.has(v)) {
+        defaultVal = v;
+      }
+    }
+  } else {
+    const recs = options.filter((o) => o.recommended).map((o) => o.value);
+    if (recs.length > 0) {
+      defaultVal = type === "multi" ? recs : recs[0];
+    }
+  }
+  options = options.map((o) => {
+    const isRec = Boolean(o.recommended) || (type === "multi" ? Array.isArray(defaultVal) && defaultVal.includes(o.value) : defaultVal === o.value);
+    return isRec ? { ...o, recommended: true } : o;
+  });
+  return {
+    id,
+    prompt,
+    type,
+    required,
+    options,
+    ...context ? { context } : {},
+    ...anchor ? { anchor } : {},
+    ...defaultVal !== void 0 ? { default: defaultVal } : {}
+  };
+}
+function loadAnswersSidecar(absDocPath) {
+  const scPath = sidecarPathForDoc(absDocPath);
+  if (!fs3.existsSync(scPath)) return null;
+  try {
+    const stat = fs3.statSync(scPath);
+    if (!stat.isFile()) return null;
+    const raw = JSON.parse(fs3.readFileSync(scPath, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (raw.version !== 1 || !Array.isArray(raw.questions)) return null;
+    const questions = [];
+    const seenIds = /* @__PURE__ */ new Set();
+    for (const q of raw.questions) {
+      const norm = normalizeQuestion(q);
+      if (!norm || seenIds.has(norm.id)) return null;
+      seenIds.add(norm.id);
+      questions.push(norm);
+    }
+    if (questions.length === 0) return null;
+    const status = typeof raw.status === "string" && VALID_STATUSES.has(raw.status) ? raw.status : "open";
+    const answers = {};
+    if (raw.answers && typeof raw.answers === "object" && !Array.isArray(raw.answers)) {
+      for (const [k, v] of Object.entries(raw.answers)) {
+        if (!seenIds.has(k) || !v || typeof v !== "object" || Array.isArray(v)) continue;
+        const a = v;
+        const value = typeof a.value === "string" || Array.isArray(a.value) ? a.value : null;
+        answers[k] = {
+          value,
+          note: typeof a.note === "string" ? a.note : "",
+          ...typeof a.answeredAt === "string" ? { answeredAt: a.answeredAt } : {}
+        };
+      }
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    return {
+      version: 1,
+      doc: typeof raw.doc === "string" && raw.doc ? raw.doc : path4.basename(absDocPath),
+      title: typeof raw.title === "string" && raw.title ? raw.title : path4.basename(absDocPath),
+      status,
+      revision: typeof raw.revision === "number" && Number.isFinite(raw.revision) ? raw.revision : 1,
+      createdAt: typeof raw.createdAt === "string" ? raw.createdAt : now,
+      updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : now,
+      submittedAt: typeof raw.submittedAt === "string" ? raw.submittedAt : null,
+      consumedAt: typeof raw.consumedAt === "string" ? raw.consumedAt : null,
+      consumedBy: typeof raw.consumedBy === "string" ? raw.consumedBy : null,
+      summaryNote: typeof raw.summaryNote === "string" ? raw.summaryNote : "",
+      questions,
+      answers
+    };
+  } catch (err) {
+    console.warn(
+      `[refdoc] Warning: ignoring malformed answers sidecar ${scPath}:`,
+      err instanceof Error ? err.message : String(err)
+    );
+    return null;
+  }
+}
+function isAnsweredValue(q, val) {
+  if (q.type === "multi") {
+    return Array.isArray(val) && val.length > 0;
+  }
+  return typeof val === "string" && val.trim().length > 0;
+}
+function computeAnswersSummary(sidecar) {
+  const reqQuestions = sidecar.questions.filter((q) => q.required !== false);
+  let answeredCount = 0;
+  let requiredAnsweredCount = 0;
+  for (const q of sidecar.questions) {
+    const a = sidecar.answers[q.id];
+    if (a && isAnsweredValue(q, a.value)) {
+      answeredCount++;
+      if (q.required !== false) requiredAnsweredCount++;
+    }
+  }
+  return {
+    status: sidecar.status,
+    revision: sidecar.revision,
+    totalCount: sidecar.questions.length,
+    requiredCount: reqQuestions.length,
+    answeredCount,
+    requiredAnsweredCount,
+    submittedAt: sidecar.submittedAt,
+    consumedAt: sidecar.consumedAt,
+    consumedBy: sidecar.consumedBy
+  };
+}
+function stripOuterParagraph(html) {
+  const trimmed = html.trim();
+  const match = /^<p>([\s\S]*)<\/p>$/i.exec(trimmed);
+  if (match && !match[1].includes("</p>")) {
+    return match[1];
+  }
+  return trimmed;
+}
+function renderDocAnswers(sidecar, writable, renderOpts) {
+  const renderedQuestions = sidecar.questions.map((q) => ({
+    ...q,
+    promptHtml: stripOuterParagraph(renderMarkdownToHtml(q.prompt, renderOpts)),
+    contextHtml: q.context ? renderMarkdownToHtml(q.context, renderOpts) : void 0,
+    options: q.options.map((o) => ({
+      ...o,
+      labelHtml: stripOuterParagraph(renderMarkdownToHtml(o.label, renderOpts)),
+      detailHtml: o.detail ? stripOuterParagraph(renderMarkdownToHtml(o.detail, renderOpts)) : void 0
+    }))
+  }));
+  return {
+    sidecar,
+    renderedQuestions,
+    summary: computeAnswersSummary(sidecar),
+    writable
+  };
+}
+function validateAnswerValue(q, rawVal) {
+  if (rawVal === null || rawVal === void 0) return null;
+  const optValues = new Set(q.options.map((o) => o.value));
+  if (q.type === "yesno") {
+    if (typeof rawVal !== "string") {
+      throw new AnswerValidationError(`Question "${q.id}" expects "yes" or "no".`);
+    }
+    const v = rawVal.trim().toLowerCase();
+    if (!v) return null;
+    if (v !== "yes" && v !== "no") {
+      throw new AnswerValidationError(`Question "${q.id}" expects "yes" or "no", got "${rawVal}".`);
+    }
+    return v;
+  }
+  if (q.type === "choice") {
+    if (typeof rawVal !== "string") {
+      throw new AnswerValidationError(`Question "${q.id}" expects a string option value.`);
+    }
+    const v = rawVal.trim();
+    if (!v) return null;
+    if (!optValues.has(v)) {
+      throw new AnswerValidationError(
+        `Invalid option "${v}" for question "${q.id}". Expected one of: ${[...optValues].join(", ")}.`
+      );
+    }
+    return v;
+  }
+  if (!Array.isArray(rawVal)) {
+    throw new AnswerValidationError(`Question "${q.id}" expects an array of option values.`);
+  }
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of rawVal) {
+    if (typeof item !== "string") {
+      throw new AnswerValidationError(`Question "${q.id}" options must be strings.`);
+    }
+    const v = item.trim();
+    if (!v) continue;
+    if (!optValues.has(v)) {
+      throw new AnswerValidationError(
+        `Invalid option "${v}" for question "${q.id}". Expected subset of: ${[...optValues].join(", ")}.`
+      );
+    }
+    if (!seen.has(v)) {
+      seen.add(v);
+      out.push(v);
+    }
+  }
+  return out;
+}
+function applyAnswerUpdate(sidecar, req) {
+  if (typeof req.expectedRevision === "number" && req.expectedRevision !== sidecar.revision) {
+    throw new RevisionConflictError(req.expectedRevision, sidecar);
+  }
+  if (req.action !== "draft" && req.action !== "submit") {
+    throw new AnswerValidationError(`Unsupported action "${String(req.action)}".`, "BAD_ACTION");
+  }
+  const qById = new Map(sidecar.questions.map((q) => [q.id, q]));
+  const incomingAnswers = req.answers ?? {};
+  for (const key of Object.keys(incomingAnswers)) {
+    if (!qById.has(key)) {
+      throw new AnswerValidationError(`Unknown question id "${key}".`, "UNKNOWN_QUESTION");
+    }
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const nextAnswers = {};
+  for (const q of sidecar.questions) {
+    const prev = sidecar.answers[q.id];
+    const hasIncoming = Object.prototype.hasOwnProperty.call(incomingAnswers, q.id);
+    const inc = hasIncoming ? incomingAnswers[q.id] : void 0;
+    const val = hasIncoming ? validateAnswerValue(q, inc?.value) : prev ? prev.value : null;
+    const note = hasIncoming ? typeof inc?.note === "string" ? inc.note : "" : prev?.note ?? "";
+    const hasVal = isAnsweredValue(q, val);
+    if (hasVal || note.trim().length > 0) {
+      const sameVal = prev !== void 0 && JSON.stringify(prev.value) === JSON.stringify(val);
+      nextAnswers[q.id] = {
+        value: val,
+        note,
+        ...hasVal ? { answeredAt: sameVal && prev?.answeredAt ? prev.answeredAt : now } : {}
+      };
+    }
+  }
+  const missingRequired = sidecar.questions.filter((q) => q.required !== false && !isAnsweredValue(q, nextAnswers[q.id]?.value)).map((q) => q.id);
+  if (req.action === "submit" && missingRequired.length > 0) {
+    throw new AnswerValidationError(
+      `Cannot submit; unanswered required question(s): ${missingRequired.join(", ")}.`,
+      "INCOMPLETE",
+      { missing: missingRequired }
+    );
+  }
+  const nextSummaryNote = typeof req.summaryNote === "string" ? req.summaryNote : sidecar.summaryNote;
+  const hasAnyContent = Object.keys(nextAnswers).length > 0 || nextSummaryNote.trim().length > 0;
+  const nextStatus = req.action === "submit" ? "answered" : hasAnyContent ? "draft" : "open";
+  return {
+    ...sidecar,
+    status: nextStatus,
+    revision: sidecar.revision + 1,
+    updatedAt: now,
+    submittedAt: nextStatus === "answered" ? now : null,
+    consumedAt: null,
+    consumedBy: null,
+    summaryNote: nextSummaryNote,
+    answers: nextAnswers
+  };
+}
+function writeAnswersSidecarAtomic(absSidecarPath, sidecar) {
+  const dir = path4.dirname(absSidecarPath);
+  fs3.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${absSidecarPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  fs3.writeFileSync(tmpPath, JSON.stringify(sidecar, null, 2) + "\n", "utf8");
+  fs3.renameSync(tmpPath, absSidecarPath);
+}
+
 // src/core/indexer.ts
 function computeAuthorityScore(cand, config, sameCatTableDefsInDoc = 0) {
   let score = cand.baseWeight;
@@ -1806,6 +2195,7 @@ ${doc.summary}` : `**${doc.title}**`,
   }
   const docsRecord = {};
   const renderedDocs = {};
+  const absPathByRelPath = {};
   const definedByDoc = /* @__PURE__ */ new Map();
   for (const ent of entities.values()) {
     for (const d of ent.definitions) {
@@ -1848,6 +2238,23 @@ ${doc.summary}` : `**${doc.title}**`,
     backlinks.sort(
       (a, b) => naturalCompare(a.fromDocPath, b.fromDocPath) || a.line - b.line
     );
+    absPathByRelPath[doc.file.relPath] = doc.file.absPath;
+    const sidecar = config.answers.enabled ? loadAnswersSidecar(doc.file.absPath) : null;
+    const renderedAnswers = sidecar ? renderDocAnswers(
+      sidecar,
+      isPathWritable(
+        doc.file.relPath,
+        config.answers.writablePaths,
+        doc.file.absPath,
+        config.configDir
+      ),
+      {
+        docPath: doc.file.relPath,
+        ctx: matcherCtx,
+        danglingKeys: danglingSet,
+        indexedDocs: indexedDocSet
+      }
+    ) : void 0;
     const docRecord = {
       path: doc.file.relPath,
       rootName: doc.file.rootName,
@@ -1859,7 +2266,8 @@ ${doc.summary}` : `**${doc.title}**`,
       backlinks,
       wordCount: doc.wordCount,
       lineCount: doc.lineCount,
-      mtimeMs: doc.file.mtimeMs
+      mtimeMs: doc.file.mtimeMs,
+      ...renderedAnswers ? { answersSummary: renderedAnswers.summary } : {}
     };
     docsRecord[doc.file.relPath] = docRecord;
     const html = renderAstToHtml(doc.ast, {
@@ -1874,7 +2282,8 @@ ${doc.summary}` : `**${doc.title}**`,
       path: doc.file.relPath,
       html,
       rawMarkdown: doc.file.content,
-      doc: docRecord
+      doc: docRecord,
+      ...renderedAnswers ? { answers: renderedAnswers } : {}
     };
   }
   const categoryStats = /* @__PURE__ */ new Map();
@@ -1946,7 +2355,8 @@ ${doc.summary}` : `**${doc.title}**`,
         multiDefinedKeys
       }
     },
-    renderedDocs
+    renderedDocs,
+    absPathByRelPath
   };
 }
 
@@ -2063,13 +2473,13 @@ function buildNavigationHash(target) {
 
 // src/cli/server.ts
 import http from "node:http";
-import fs3 from "node:fs";
+import fs4 from "node:fs";
 import os from "node:os";
-import path4 from "node:path";
+import path5 from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-var __dirname = path4.dirname(fileURLToPath(import.meta.url));
-var INSTANCE_REGISTRY_PATH = path4.join(os.tmpdir(), "refdoc-instances.json");
+var __dirname = path5.dirname(fileURLToPath(import.meta.url));
+var INSTANCE_REGISTRY_PATH = path5.join(os.tmpdir(), "refdoc-instances.json");
 var MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
@@ -2081,12 +2491,12 @@ var MIME_TYPES = {
 };
 function resolveWebDir() {
   const candidates = [
-    path4.join(__dirname, "web"),
-    path4.resolve(__dirname, "..", "dist", "web"),
-    path4.resolve(__dirname, "..", "..", "dist", "web")
+    path5.join(__dirname, "web"),
+    path5.resolve(__dirname, "..", "dist", "web"),
+    path5.resolve(__dirname, "..", "..", "dist", "web")
   ];
   for (const dir of candidates) {
-    if (fs3.existsSync(path4.join(dir, "index.html"))) {
+    if (fs4.existsSync(path5.join(dir, "index.html"))) {
       return dir;
     }
   }
@@ -2109,8 +2519,8 @@ function openBrowser(url) {
 }
 function readRegistry() {
   try {
-    if (!fs3.existsSync(INSTANCE_REGISTRY_PATH)) return [];
-    const parsed = JSON.parse(fs3.readFileSync(INSTANCE_REGISTRY_PATH, "utf8"));
+    if (!fs4.existsSync(INSTANCE_REGISTRY_PATH)) return [];
+    const parsed = JSON.parse(fs4.readFileSync(INSTANCE_REGISTRY_PATH, "utf8"));
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
@@ -2118,7 +2528,7 @@ function readRegistry() {
 }
 function writeRegistry(entries) {
   try {
-    fs3.writeFileSync(INSTANCE_REGISTRY_PATH, JSON.stringify(entries, null, 2), "utf8");
+    fs4.writeFileSync(INSTANCE_REGISTRY_PATH, JSON.stringify(entries, null, 2), "utf8");
   } catch {
   }
 }
@@ -2136,11 +2546,11 @@ function unregisterInstanceEntry(url) {
 }
 function rootsCoveredBy(requestedRoots, serverRoots) {
   if (requestedRoots.length === 0) return true;
-  const normServer = serverRoots.map((r) => path4.resolve(r));
+  const normServer = serverRoots.map((r) => path5.resolve(r));
   return requestedRoots.every((req) => {
-    const normReq = path4.resolve(req);
+    const normReq = path5.resolve(req);
     return normServer.some(
-      (srv) => normReq === srv || normReq.startsWith(srv + path4.sep)
+      (srv) => normReq === srv || normReq.startsWith(srv + path5.sep)
     );
   });
 }
@@ -2163,7 +2573,7 @@ async function probeHealth(url) {
 }
 async function findRunningInstance(opts) {
   const cwd = opts.cwd ?? process.cwd();
-  const resolvedReqRoots = opts.explicitPaths.map((p) => path4.resolve(cwd, p));
+  const resolvedReqRoots = opts.explicitPaths.map((p) => path5.resolve(cwd, p));
   const directUrl = `http://${opts.host}:${opts.port}`;
   const directHealth = await probeHealth(directUrl);
   if (directHealth && rootsCoveredBy(resolvedReqRoots, directHealth.roots)) {
@@ -2196,11 +2606,24 @@ async function sendRemoteNavigate(baseUrl, req) {
   const data = await res.json();
   return data;
 }
+var MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on("data", (chunk) => chunks.push(chunk));
+    let totalBytes = 0;
+    let aborted = false;
+    req.on("data", (chunk) => {
+      if (aborted) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_JSON_BODY_BYTES) {
+        aborted = true;
+        reject(new Error("Request body too large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on("end", () => {
+      if (aborted) return;
       try {
         const text = Buffer.concat(chunks).toString("utf8");
         resolve(text ? JSON.parse(text) : {});
@@ -2215,7 +2638,53 @@ async function startServer(config, opts) {
   const webDir = opts.webDir ?? resolveWebDir();
   let current = buildIndex(config);
   const sseClients = /* @__PURE__ */ new Set();
+  const answerWriteLocks = /* @__PURE__ */ new Map();
+  const recentSelfWrites = /* @__PURE__ */ new Map();
   let boundUrl = "";
+  const markSelfWrite = (absPath) => {
+    const now = Date.now();
+    recentSelfWrites.set(path5.resolve(absPath), now + 600);
+    for (const [k, exp] of recentSelfWrites) {
+      if (exp <= now) recentSelfWrites.delete(k);
+    }
+  };
+  const isRecentSelfWrite = (root, filename) => {
+    if (!filename) return false;
+    const abs = path5.resolve(root, String(filename));
+    const exp = recentSelfWrites.get(abs);
+    if (!exp) return false;
+    if (exp <= Date.now()) {
+      recentSelfWrites.delete(abs);
+      return false;
+    }
+    return true;
+  };
+  const withAnswerLock = (key, fn) => {
+    const prev = answerWriteLocks.get(key) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const cleanup = next.then(
+      () => {
+        if (answerWriteLocks.get(key) === cleanup) answerWriteLocks.delete(key);
+      },
+      () => {
+        if (answerWriteLocks.get(key) === cleanup) answerWriteLocks.delete(key);
+      }
+    );
+    answerWriteLocks.set(key, cleanup);
+    return next;
+  };
+  const isAllowedOrigin = (originHeader) => {
+    if (!originHeader) return true;
+    try {
+      const origin = new URL(originHeader);
+      const bound = new URL(boundUrl);
+      const samePort = origin.port === bound.port;
+      const localHosts = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "[::1]", bound.hostname]);
+      return origin.protocol === bound.protocol && samePort && localHosts.has(origin.hostname);
+    } catch {
+      return false;
+    }
+  };
   const broadcast = (payload) => {
     const data = `data: ${JSON.stringify(payload)}
 
@@ -2229,7 +2698,23 @@ async function startServer(config, opts) {
     }
   };
   const triggerNavigate = (navReq) => {
-    const target = resolveNavigationTarget(current.index, navReq);
+    let target = resolveNavigationTarget(current.index, navReq);
+    if (navReq.doc && !target.docPath) {
+      try {
+        current = buildIndex(config);
+        broadcast({
+          type: "reindexed",
+          generatedAt: current.index.generatedAt,
+          stats: current.index.stats
+        });
+        target = resolveNavigationTarget(current.index, navReq);
+      } catch (err) {
+        console.error(
+          "[refdoc] Navigate re-index error:",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
     broadcast({
       type: "navigate",
       mode: target.mode,
@@ -2263,14 +2748,15 @@ async function startServer(config, opts) {
   if (opts.watch) {
     for (const root of config.roots) {
       try {
-        const w = fs3.watch(root, { recursive: true }, (_event, filename) => {
+        const w = fs4.watch(root, { recursive: true }, (_event, filename) => {
           if (filename && !/\.(md|mdx|markdown|json)$/i.test(String(filename))) return;
+          if (isRecentSelfWrite(root, filename)) return;
           scheduleRebuild();
         });
         watchers.push(w);
       } catch {
         try {
-          const w = fs3.watch(root, () => scheduleRebuild());
+          const w = fs4.watch(root, () => scheduleRebuild());
           watchers.push(w);
         } catch {
         }
@@ -2348,6 +2834,124 @@ async function startServer(config, opts) {
       res.end(JSON.stringify(payload));
       return;
     }
+    if (pathname === "/api/answers" && req.method === "GET") {
+      const docPath = reqUrl.searchParams.get("path") ?? "";
+      const payload = current.renderedDocs[docPath];
+      if (!payload || !payload.answers) {
+        res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: `No answers sidecar for document: ${docPath}` }));
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-cache"
+      });
+      res.end(JSON.stringify({ ok: true, ...payload.answers }));
+      return;
+    }
+    if (pathname === "/api/answers" && req.method === "POST") {
+      const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+      if (!contentType.includes("application/json")) {
+        res.writeHead(415, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Expected Content-Type: application/json" }));
+        return;
+      }
+      if (!isAllowedOrigin(req.headers.origin)) {
+        res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Cross-origin answer writes are forbidden" }));
+        return;
+      }
+      readJsonBody(req).then(async (body) => {
+        const updateReq = body ?? {};
+        const docPath = typeof updateReq.path === "string" ? updateReq.path : "";
+        const absDocPath = current.absPathByRelPath[docPath];
+        if (!docPath || !absDocPath) {
+          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: `Document not found: ${docPath}` }));
+          return;
+        }
+        if (!config.answers.enabled || !isPathWritable(docPath, config.answers.writablePaths, absDocPath, config.configDir)) {
+          res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: "READ_ONLY",
+              error: `Answers for "${docPath}" are read-only (configure answers.writablePaths or --writable).`
+            })
+          );
+          return;
+        }
+        await withAnswerLock(docPath, async () => {
+          const latest = loadAnswersSidecar(absDocPath);
+          if (!latest) {
+            res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ ok: false, error: `No answers sidecar found for ${docPath}` }));
+            return;
+          }
+          try {
+            const updated = applyAnswerUpdate(latest, updateReq);
+            const absSidecarPath = sidecarPathForDoc(absDocPath);
+            markSelfWrite(absSidecarPath);
+            writeAnswersSidecarAtomic(absSidecarPath, updated);
+            current = buildIndex(config);
+            const refreshed = current.renderedDocs[docPath]?.answers;
+            broadcast({
+              type: "answers-updated",
+              docPath,
+              revision: updated.revision,
+              summary: refreshed?.summary
+            });
+            res.writeHead(200, {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-cache"
+            });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                sidecar: updated,
+                summary: refreshed?.summary,
+                answers: refreshed
+              })
+            );
+          } catch (err) {
+            if (err instanceof RevisionConflictError) {
+              res.writeHead(409, { "Content-Type": "application/json; charset=utf-8" });
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  code: err.code,
+                  error: err.message,
+                  latest: err.latest
+                })
+              );
+              return;
+            }
+            if (err instanceof AnswerValidationError) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  code: err.code,
+                  error: err.message,
+                  details: err.details
+                })
+              );
+              return;
+            }
+            throw err;
+          }
+        });
+      }).catch((err) => {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          })
+        );
+      });
+      return;
+    }
     if (pathname === "/api/events") {
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -2364,25 +2968,25 @@ async function startServer(config, opts) {
       return;
     }
     const cleanRel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-    const assetPath = path4.resolve(webDir, cleanRel);
-    if (!assetPath.startsWith(path4.resolve(webDir))) {
+    const assetPath = path5.resolve(webDir, cleanRel);
+    if (!assetPath.startsWith(path5.resolve(webDir))) {
       res.writeHead(403);
       res.end("Forbidden");
       return;
     }
-    if (fs3.existsSync(assetPath) && fs3.statSync(assetPath).isFile()) {
-      const ext = path4.extname(assetPath).toLowerCase();
+    if (fs4.existsSync(assetPath) && fs4.statSync(assetPath).isFile()) {
+      const ext = path5.extname(assetPath).toLowerCase();
       res.writeHead(200, {
         "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
         "Cache-Control": "no-cache"
       });
-      fs3.createReadStream(assetPath).pipe(res);
+      fs4.createReadStream(assetPath).pipe(res);
       return;
     }
-    const indexHtml = path4.join(webDir, "index.html");
-    if (fs3.existsSync(indexHtml)) {
+    const indexHtml = path5.join(webDir, "index.html");
+    if (fs4.existsSync(indexHtml)) {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      fs3.createReadStream(indexHtml).pipe(res);
+      fs4.createReadStream(indexHtml).pipe(res);
       return;
     }
     res.writeHead(404);
@@ -2452,8 +3056,8 @@ async function startServer(config, opts) {
 }
 
 // src/cli/build.ts
-import fs4 from "node:fs";
-import path5 from "node:path";
+import fs5 from "node:fs";
+import path6 from "node:path";
 import crypto from "node:crypto";
 function staticDocFilename(docPath) {
   const hash = crypto.createHash("sha1").update(docPath).digest("hex").slice(0, 12);
@@ -2461,28 +3065,30 @@ function staticDocFilename(docPath) {
   return `${base}-${hash}.json`;
 }
 function buildStaticSite(config, outDir) {
-  const absOut = path5.resolve(outDir);
+  const absOut = path6.resolve(outDir);
   const webDir = resolveWebDir();
   const result = buildIndex(config);
-  fs4.mkdirSync(path5.join(absOut, "data", "docs"), { recursive: true });
-  const html = fs4.readFileSync(path5.join(webDir, "index.html"), "utf8");
+  fs5.mkdirSync(path6.join(absOut, "data", "docs"), { recursive: true });
+  const html = fs5.readFileSync(path6.join(webDir, "index.html"), "utf8");
   const docFileMap = {};
   for (const docPath of result.index.docOrder) {
     const filename = staticDocFilename(docPath);
     docFileMap[docPath] = `data/docs/${filename}`;
-    fs4.writeFileSync(
-      path5.join(absOut, "data", "docs", filename),
-      JSON.stringify(result.renderedDocs[docPath]),
+    const rawPayload = result.renderedDocs[docPath];
+    const staticPayload = rawPayload.answers ? { ...rawPayload, answers: { ...rawPayload.answers, writable: false } } : rawPayload;
+    fs5.writeFileSync(
+      path6.join(absOut, "data", "docs", filename),
+      JSON.stringify(staticPayload),
       "utf8"
     );
   }
-  fs4.writeFileSync(
-    path5.join(absOut, "data", "index.json"),
+  fs5.writeFileSync(
+    path6.join(absOut, "data", "index.json"),
     JSON.stringify(result.index),
     "utf8"
   );
-  fs4.writeFileSync(
-    path5.join(absOut, "data", "manifest.json"),
+  fs5.writeFileSync(
+    path6.join(absOut, "data", "manifest.json"),
     JSON.stringify({ docs: docFileMap }, null, 2),
     "utf8"
   );
@@ -2491,9 +3097,9 @@ function buildStaticSite(config, outDir) {
     `  <script>window.__REFDOC_STATIC__ = true;</script>
 </head>`
   );
-  fs4.writeFileSync(path5.join(absOut, "index.html"), staticHtml, "utf8");
-  fs4.copyFileSync(path5.join(webDir, "app.js"), path5.join(absOut, "app.js"));
-  fs4.copyFileSync(path5.join(webDir, "app.css"), path5.join(absOut, "app.css"));
+  fs5.writeFileSync(path6.join(absOut, "index.html"), staticHtml, "utf8");
+  fs5.copyFileSync(path6.join(webDir, "app.js"), path6.join(absOut, "app.js"));
+  fs5.copyFileSync(path6.join(webDir, "app.css"), path6.join(absOut, "app.css"));
   return {
     outDir: absOut,
     docCount: result.index.stats.docCount,
@@ -2522,6 +3128,7 @@ OPTIONS
   -c, --config <file>      Path to refdoc.config.json
   -o, --out <dir>          Output directory for "build" (default: ./refdoc-site)
   -t, --title <text>       Custom title shown in the UI header
+  -w, --writable <prefix>  Allow saving .answers.json sidecars under path prefix (repeatable)
       --no-open            Do not open the browser automatically
       --no-watch           Disable file watching / live reload
       --no-local-ids       Disable document-local ID autodetection
@@ -2548,7 +3155,8 @@ function parseArgs(argv) {
     outDir: "./refdoc-site",
     json: false,
     noLocalIds: false,
-    ids: []
+    ids: [],
+    writablePaths: []
   };
   let i = 0;
   if (argv[0] && ["serve", "build", "inspect", "init"].includes(argv[0])) {
@@ -2580,6 +3188,10 @@ function parseArgs(argv) {
       res.outDir = argv[++i] ?? "./refdoc-site";
     } else if (arg === "-t" || arg === "--title") {
       res.title = argv[++i];
+    } else if (arg === "-w" || arg === "--writable") {
+      const val = argv[++i];
+      if (!val) throw new Error("Missing value for --writable");
+      res.writablePaths.push(val);
     } else if (arg === "-d" || arg === "--doc") {
       const val = argv[++i];
       if (!val) throw new Error("Missing value for --doc");
@@ -2665,7 +3277,8 @@ async function main() {
     configPath: args.configPath,
     overrides: {
       ...args.title ? { title: args.title } : {},
-      ...args.noLocalIds ? { autodetect: { localIds: false } } : {}
+      ...args.noLocalIds ? { autodetect: { localIds: false } } : {},
+      ...args.writablePaths.length > 0 ? { answers: { writablePaths: args.writablePaths } } : {}
     }
   });
   if (args.command === "inspect") {
@@ -2720,8 +3333,8 @@ refdoc inspect \u2014 ${index2.title}`);
     return;
   }
   if (args.command === "init") {
-    const outPath = path6.resolve(process.cwd(), "refdoc.config.json");
-    if (fs5.existsSync(outPath)) {
+    const outPath = path7.resolve(process.cwd(), "refdoc.config.json");
+    if (fs6.existsSync(outPath)) {
       throw new Error(`refdoc.config.json already exists at ${outPath}`);
     }
     const { index: index2 } = buildIndex(config);
@@ -2748,7 +3361,7 @@ refdoc inspect \u2014 ${index2.title}`);
         }
       ]
     };
-    fs5.writeFileSync(outPath, JSON.stringify(starter, null, 2) + "\n", "utf8");
+    fs6.writeFileSync(outPath, JSON.stringify(starter, null, 2) + "\n", "utf8");
     console.log(
       `Created ${outPath} (autodetected ${index2.categories.length} categories across ${index2.stats.docCount} docs).`
     );

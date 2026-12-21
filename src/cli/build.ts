@@ -27,9 +27,13 @@ export function buildStaticSite(
   for (const docPath of result.index.docOrder) {
     const filename = staticDocFilename(docPath);
     docFileMap[docPath] = `data/docs/${filename}`;
+    const rawPayload = result.renderedDocs[docPath];
+    const staticPayload = rawPayload.answers
+      ? { ...rawPayload, answers: { ...rawPayload.answers, writable: false } }
+      : rawPayload;
     fs.writeFileSync(
       path.join(absOut, 'data', 'docs', filename),
-      JSON.stringify(result.renderedDocs[docPath]),
+      JSON.stringify(staticPayload),
       'utf8',
     );
   }

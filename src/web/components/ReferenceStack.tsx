@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'preact/hooks';
 import type { DocRecord, EntityRecord, RefdocIndex } from '../../core/types.js';
 import { getModKeySymbol, isNewTabModifier, type ModifierEventLike } from '../interactions.js';
+import { AnswersPanel, countDraftAnswered, type AnswersPanelProps } from './AnswersPanel.js';
 
 export interface OpenRefCard {
   entityKey: string;
@@ -15,9 +16,10 @@ interface ReferenceStackProps {
   activeDoc: DocRecord | null;
   cards: OpenRefCard[];
   trail: string[];
-  activeTab: 'refs' | 'doc';
+  activeTab: 'refs' | 'doc' | 'questions';
   width?: number;
-  onTabChange(tab: 'refs' | 'doc'): void;
+  onTabChange(tab: 'refs' | 'doc' | 'questions'): void;
+  answersProps?: Omit<AnswersPanelProps, 'compact'> | null;
   onClickEntity(entityKey: string, ev?: ModifierEventLike, fromKey?: string): void;
   onDigInto(entityKey: string, fromKey?: string): void;
   onTogglePin(entityKey: string): void;
@@ -418,6 +420,7 @@ export function ReferenceStack({
   activeTab,
   width,
   onTabChange,
+  answersProps,
   onClickEntity,
   onDigInto,
   onTogglePin,
@@ -493,6 +496,25 @@ export function ReferenceStack({
   return (
     <aside class="right-panel" style={width ? { width: `${width}px` } : undefined}>
       <div class="panel-tabs">
+        {answersProps && (
+          <button
+            class={`panel-tab ${activeTab === 'questions' ? 'active' : ''}`}
+            onClick={() => onTabChange('questions')}
+          >
+            Questions
+            <span
+              class={`badge-count ${
+                answersProps.data.sidecar.status === 'open' ||
+                answersProps.data.sidecar.status === 'draft'
+                  ? 'badge-warn'
+                  : ''
+              }`}
+            >
+              {countDraftAnswered(answersProps.data, answersProps.draftAnswers)}/
+              {answersProps.data.summary.totalCount}
+            </span>
+          </button>
+        )}
         <button
           class={`panel-tab ${activeTab === 'refs' ? 'active' : ''}`}
           onClick={() => onTabChange('refs')}
@@ -508,7 +530,11 @@ export function ReferenceStack({
         </button>
       </div>
 
-      {activeTab === 'refs' ? (
+      {activeTab === 'questions' && answersProps ? (
+        <div class="panel-scroll">
+          <AnswersPanel {...answersProps} compact={true} />
+        </div>
+      ) : activeTab === 'refs' ? (
         <>
           {trail.length > 1 && (
             <div class="trail-bar" title="Reference exploration trail">

@@ -11,7 +11,20 @@ import {
   NavigationTarget,
   resolveNavigationTarget,
 } from '../core/navigate.js';
-import { BuildIndexResult, ResolvedRefdocConfig } from '../core/types.js';
+import {
+  AnswerUpdateRequest,
+  BuildIndexResult,
+  ResolvedRefdocConfig,
+} from '../core/types.js';
+import {
+  AnswerValidationError,
+  applyAnswerUpdate,
+  isPathWritable,
+  loadAnswersSidecar,
+  RevisionConflictError,
+  sidecarPathForDoc,
+  writeAnswersSidecarAtomic,
+} from '../core/answers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const INSTANCE_REGISTRY_PATH = path.join(os.tmpdir(), 'refdoc-instances.json');
@@ -225,11 +238,25 @@ export async function sendRemoteNavigate(
   return data;
 }
 
+const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
+
 function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    let totalBytes = 0;
+    let aborted = false;
+    req.on('data', (chunk: Buffer) => {
+      if (aborted) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_JSON_BODY_BYTES) {
+        aborted = true;
+        reject(new Error('Request body too large'));
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on('end', () => {
+      if (aborted) return;
       try {
         const text = Buffer.concat(chunks).toString('utf8');
         resolve(text ? JSON.parse(text) : {});
@@ -248,7 +275,57 @@ export async function startServer(
   const webDir = opts.webDir ?? resolveWebDir();
   let current = buildIndex(config);
   const sseClients = new Set<http.ServerResponse>();
+  const answerWriteLocks = new Map<string, Promise<void>>();
+  const recentSelfWrites = new Map<string, number>();
   let boundUrl = '';
+
+  const markSelfWrite = (absPath: string) => {
+    const now = Date.now();
+    recentSelfWrites.set(path.resolve(absPath), now + 600);
+    for (const [k, exp] of recentSelfWrites) {
+      if (exp <= now) recentSelfWrites.delete(k);
+    }
+  };
+
+  const isRecentSelfWrite = (root: string, filename: string | Buffer | null): boolean => {
+    if (!filename) return false;
+    const abs = path.resolve(root, String(filename));
+    const exp = recentSelfWrites.get(abs);
+    if (!exp) return false;
+    if (exp <= Date.now()) {
+      recentSelfWrites.delete(abs);
+      return false;
+    }
+    return true;
+  };
+
+  const withAnswerLock = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = answerWriteLocks.get(key) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const cleanup = next.then(
+      () => {
+        if (answerWriteLocks.get(key) === cleanup) answerWriteLocks.delete(key);
+      },
+      () => {
+        if (answerWriteLocks.get(key) === cleanup) answerWriteLocks.delete(key);
+      },
+    );
+    answerWriteLocks.set(key, cleanup);
+    return next;
+  };
+
+  const isAllowedOrigin = (originHeader: string | undefined): boolean => {
+    if (!originHeader) return true;
+    try {
+      const origin = new URL(originHeader);
+      const bound = new URL(boundUrl);
+      const samePort = origin.port === bound.port;
+      const localHosts = new Set(['127.0.0.1', 'localhost', '[::1]', bound.hostname]);
+      return origin.protocol === bound.protocol && samePort && localHosts.has(origin.hostname);
+    } catch {
+      return false;
+    }
+  };
 
   const broadcast = (payload: Record<string, unknown>) => {
     const data = `data: ${JSON.stringify(payload)}\n\n`;
@@ -264,7 +341,25 @@ export async function startServer(
   const triggerNavigate = (
     navReq: NavigationRequest,
   ): { target: NavigationTarget; clientsNotified: number } => {
-    const target = resolveNavigationTarget(current.index, navReq);
+    let target = resolveNavigationTarget(current.index, navReq);
+    // If a newly written doc was requested before the fs.watch debounce fired (or with watch disabled),
+    // re-index immediately so `make show DOC=backstage/open/<new>.md` never races.
+    if (navReq.doc && !target.docPath) {
+      try {
+        current = buildIndex(config);
+        broadcast({
+          type: 'reindexed',
+          generatedAt: current.index.generatedAt,
+          stats: current.index.stats,
+        });
+        target = resolveNavigationTarget(current.index, navReq);
+      } catch (err) {
+        console.error(
+          '[refdoc] Navigate re-index error:',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
     broadcast({
       type: 'navigate',
       mode: target.mode,
@@ -304,6 +399,7 @@ export async function startServer(
       try {
         const w = fs.watch(root, { recursive: true }, (_event, filename) => {
           if (filename && !/\.(md|mdx|markdown|json)$/i.test(String(filename))) return;
+          if (isRecentSelfWrite(root, filename)) return;
           scheduleRebuild();
         });
         watchers.push(w);
@@ -393,6 +489,132 @@ export async function startServer(
         'Cache-Control': 'no-cache',
       });
       res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (pathname === '/api/answers' && req.method === 'GET') {
+      const docPath = reqUrl.searchParams.get('path') ?? '';
+      const payload = current.renderedDocs[docPath];
+      if (!payload || !payload.answers) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: `No answers sidecar for document: ${docPath}` }));
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      });
+      res.end(JSON.stringify({ ok: true, ...payload.answers }));
+      return;
+    }
+
+    if (pathname === '/api/answers' && req.method === 'POST') {
+      const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        res.writeHead(415, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Expected Content-Type: application/json' }));
+        return;
+      }
+      if (!isAllowedOrigin(req.headers.origin)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Cross-origin answer writes are forbidden' }));
+        return;
+      }
+      readJsonBody(req)
+        .then(async (body) => {
+          const updateReq = (body ?? {}) as AnswerUpdateRequest;
+          const docPath = typeof updateReq.path === 'string' ? updateReq.path : '';
+          const absDocPath = current.absPathByRelPath[docPath];
+          if (!docPath || !absDocPath) {
+            res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: `Document not found: ${docPath}` }));
+            return;
+          }
+          if (
+            !config.answers.enabled ||
+            !isPathWritable(docPath, config.answers.writablePaths, absDocPath, config.configDir)
+          ) {
+            res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                code: 'READ_ONLY',
+                error: `Answers for "${docPath}" are read-only (configure answers.writablePaths or --writable).`,
+              }),
+            );
+            return;
+          }
+
+          await withAnswerLock(docPath, async () => {
+            const latest = loadAnswersSidecar(absDocPath);
+            if (!latest) {
+              res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: `No answers sidecar found for ${docPath}` }));
+              return;
+            }
+            try {
+              const updated = applyAnswerUpdate(latest, updateReq);
+              const absSidecarPath = sidecarPathForDoc(absDocPath);
+              markSelfWrite(absSidecarPath);
+              writeAnswersSidecarAtomic(absSidecarPath, updated);
+              current = buildIndex(config);
+              const refreshed = current.renderedDocs[docPath]?.answers;
+              broadcast({
+                type: 'answers-updated',
+                docPath,
+                revision: updated.revision,
+                summary: refreshed?.summary,
+              });
+              res.writeHead(200, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-cache',
+              });
+              res.end(
+                JSON.stringify({
+                  ok: true,
+                  sidecar: updated,
+                  summary: refreshed?.summary,
+                  answers: refreshed,
+                }),
+              );
+            } catch (err) {
+              if (err instanceof RevisionConflictError) {
+                res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    code: err.code,
+                    error: err.message,
+                    latest: err.latest,
+                  }),
+                );
+                return;
+              }
+              if (err instanceof AnswerValidationError) {
+                res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    code: err.code,
+                    error: err.message,
+                    details: err.details,
+                  }),
+                );
+                return;
+              }
+              throw err;
+            }
+          });
+        })
+        .catch((err) => {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        });
       return;
     }
 

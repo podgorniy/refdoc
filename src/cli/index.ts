@@ -27,6 +27,7 @@ interface ParsedArgs {
   doc?: string;
   ids: string[];
   view?: string;
+  writablePaths: string[];
 }
 
 const HELP_TEXT = `
@@ -48,6 +49,7 @@ OPTIONS
   -c, --config <file>      Path to refdoc.config.json
   -o, --out <dir>          Output directory for "build" (default: ./refdoc-site)
   -t, --title <text>       Custom title shown in the UI header
+  -w, --writable <prefix>  Allow saving .answers.json sidecars under path prefix (repeatable)
       --no-open            Do not open the browser automatically
       --no-watch           Disable file watching / live reload
       --no-local-ids       Disable document-local ID autodetection
@@ -76,6 +78,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     json: false,
     noLocalIds: false,
     ids: [],
+    writablePaths: [],
   };
 
   let i = 0;
@@ -109,6 +112,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       res.outDir = argv[++i] ?? './refdoc-site';
     } else if (arg === '-t' || arg === '--title') {
       res.title = argv[++i];
+    } else if (arg === '-w' || arg === '--writable') {
+      const val = argv[++i];
+      if (!val) throw new Error('Missing value for --writable');
+      res.writablePaths.push(val);
     } else if (arg === '-d' || arg === '--doc') {
       const val = argv[++i];
       if (!val) throw new Error('Missing value for --doc');
@@ -205,6 +212,9 @@ async function main(): Promise<void> {
     overrides: {
       ...(args.title ? { title: args.title } : {}),
       ...(args.noLocalIds ? { autodetect: { localIds: false } } : {}),
+      ...(args.writablePaths.length > 0
+        ? { answers: { writablePaths: args.writablePaths } }
+        : {}),
     },
   });
 

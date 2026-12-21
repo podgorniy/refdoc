@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import type { RefdocIndex, RenderedDocPayload } from '../core/types.js';
+import type { AnswersSidecar, RefdocIndex, RenderedDocPayload } from '../core/types.js';
 import {
   fetchDoc,
   fetchIndex,
   isStaticMode,
   NavigateEventPayload,
+  saveAnswers,
   subscribeEvents,
 } from './api.js';
+import type { AnswersPanelProps, DraftAnswerEntry } from './components/AnswersPanel.js';
 import {
   BrowserHistoryState,
   CenterMode,
@@ -87,9 +89,42 @@ export function App() {
   const [matrixCategoryId, setMatrixCategoryId] = useState<string>('all');
   const [graphFocusKey, setGraphFocusKey] = useState<string>('');
 
-  const [rightTab, setRightTab] = useState<'refs' | 'doc'>('refs');
+  const [rightTab, setRightTab] = useState<'refs' | 'doc' | 'questions'>('refs');
   const [openCards, setOpenCards] = useState<OpenRefCard[]>([]);
   const [trail, setTrail] = useState<string[]>([]);
+
+  // Stateful Q&A draft state for the active document (shared between inline panel & right tab)
+  const [draftAnswers, setDraftAnswers] = useState<Record<string, DraftAnswerEntry>>({});
+  const [draftSummaryNote, setDraftSummaryNote] = useState('');
+  const [answersDirty, setAnswersDirty] = useState(false);
+  const [answersEditing, setAnswersEditing] = useState(false);
+  const [answersSaving, setAnswersSaving] = useState(false);
+  const [answersError, setAnswersError] = useState<string | null>(null);
+  const [answersConflict, setAnswersConflict] = useState<AnswersSidecar | null>(null);
+  const answersDirtyRef = useRef(false);
+  const activeDocPathRef = useRef('');
+  const draftAnswersRef = useRef<Record<string, DraftAnswerEntry>>({});
+  const draftSummaryNoteRef = useRef('');
+  const answersEditingRef = useRef(false);
+  const answersBaseRevisionRef = useRef<number | undefined>(undefined);
+  const ownSaveInFlightRef = useRef(false);
+  const lastOwnSavedRef = useRef<{ docPath: string; revision: number } | null>(null);
+  const unsavedDraftsRef = useRef<
+    Map<
+      string,
+      {
+        answers: Record<string, DraftAnswerEntry>;
+        summaryNote: string;
+        baseRevision: number | undefined;
+        editing: boolean;
+      }
+    >
+  >(new Map());
+  answersDirtyRef.current = answersDirty;
+  activeDocPathRef.current = activeDocPath;
+  draftAnswersRef.current = draftAnswers;
+  draftSummaryNoteRef.current = draftSummaryNote;
+  answersEditingRef.current = answersEditing;
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [showLeft, setShowLeft] = useState<boolean>(() => {
@@ -711,6 +746,19 @@ export function App() {
     loadIndexData(false);
     const unsub = subscribeEvents({
       onReindexed: () => loadIndexData(true),
+      onAnswersUpdated: (ev) => {
+        const isOwn =
+          ownSaveInFlightRef.current ||
+          (lastOwnSavedRef.current?.docPath === ev.docPath &&
+            ev.revision !== undefined &&
+            lastOwnSavedRef.current?.revision === ev.revision);
+        if (isOwn) return;
+        docCacheRef.current.delete(ev.docPath);
+        loadIndexData(true);
+        if (ev.docPath === activeDocPathRef.current && answersDirtyRef.current) {
+          showToast('Answers updated externally — save or reload to reconcile.');
+        }
+      },
       onNavigate: (payload) => {
         if (indexRef.current) {
           applyNavigation(payload, indexRef.current, { replace: false });
@@ -719,7 +767,7 @@ export function App() {
       onConnected: () => setLiveConnected(true),
     });
     return unsub;
-  }, [loadIndexData, applyNavigation]);
+  }, [loadIndexData, applyNavigation, showToast]);
 
   // Fetch active document whenever activeDocPath or index.generatedAt changes
   useEffect(() => {
@@ -751,6 +799,226 @@ export function App() {
       cancelled = true;
     };
   }, [activeDocPath, index?.generatedAt]);
+
+  const hydrateDraftFromSidecar = useCallback((sidecar: AnswersSidecar, autoEdit?: boolean) => {
+    const next: Record<string, DraftAnswerEntry> = {};
+    for (const q of sidecar.questions) {
+      const a = sidecar.answers[q.id];
+      next[q.id] = {
+        value: a ? a.value : null,
+        note: a?.note ?? '',
+      };
+    }
+    answersBaseRevisionRef.current = sidecar.revision;
+    setDraftAnswers(next);
+    setDraftSummaryNote(sidecar.summaryNote ?? '');
+    setAnswersDirty(false);
+    setAnswersError(null);
+    setAnswersConflict(null);
+    if (autoEdit !== undefined) {
+      setAnswersEditing(autoEdit);
+    } else {
+      setAnswersEditing(sidecar.status === 'open' || sidecar.status === 'draft');
+    }
+  }, []);
+
+  // Sync Q&A draft state when switching documents or receiving clean updates
+  const lastHydratedDocRef = useRef<string>('');
+  useEffect(() => {
+    const docPath = docPayload?.path ?? '';
+    const switchedDoc = docPath !== lastHydratedDocRef.current;
+    const sidecar = docPayload?.answers?.sidecar;
+
+    if (switchedDoc && lastHydratedDocRef.current && answersDirtyRef.current) {
+      unsavedDraftsRef.current.set(lastHydratedDocRef.current, {
+        answers: draftAnswersRef.current,
+        summaryNote: draftSummaryNoteRef.current,
+        baseRevision: answersBaseRevisionRef.current,
+        editing: answersEditingRef.current,
+      });
+    }
+
+    if (!sidecar) {
+      if (switchedDoc) {
+        lastHydratedDocRef.current = docPath;
+        answersBaseRevisionRef.current = undefined;
+        setDraftAnswers({});
+        setDraftSummaryNote('');
+        setAnswersDirty(false);
+        setAnswersEditing(false);
+        setAnswersError(null);
+        setAnswersConflict(null);
+        setRightTab((prev) => (prev === 'questions' ? 'refs' : prev));
+      }
+      return;
+    }
+
+    if (switchedDoc) {
+      lastHydratedDocRef.current = docPath;
+      const savedDraft = unsavedDraftsRef.current.get(docPath);
+      if (savedDraft) {
+        answersBaseRevisionRef.current = savedDraft.baseRevision;
+        setDraftAnswers(savedDraft.answers);
+        setDraftSummaryNote(savedDraft.summaryNote);
+        setAnswersDirty(true);
+        setAnswersEditing(savedDraft.editing);
+        setAnswersError(null);
+        setAnswersConflict(
+          savedDraft.baseRevision !== undefined && sidecar.revision !== savedDraft.baseRevision
+            ? sidecar
+            : null,
+        );
+      } else {
+        hydrateDraftFromSidecar(sidecar);
+      }
+      if (sidecar.status === 'open' || sidecar.status === 'draft') {
+        setRightTab('questions');
+      }
+    } else if (!answersDirtyRef.current) {
+      hydrateDraftFromSidecar(sidecar);
+    } else if (
+      answersBaseRevisionRef.current !== undefined &&
+      sidecar.revision !== answersBaseRevisionRef.current
+    ) {
+      setAnswersConflict(sidecar);
+    }
+  }, [docPayload, hydrateDraftFromSidecar]);
+
+  const handleChangeAnswer = useCallback((qid: string, value: string | string[] | null) => {
+    setDraftAnswers((prev) => ({
+      ...prev,
+      [qid]: { value, note: prev[qid]?.note ?? '' },
+    }));
+    setAnswersDirty(true);
+    setAnswersError(null);
+  }, []);
+
+  const handleChangeAnswerNote = useCallback((qid: string, note: string) => {
+    setDraftAnswers((prev) => ({
+      ...prev,
+      [qid]: { value: prev[qid]?.value ?? null, note },
+    }));
+    setAnswersDirty(true);
+    setAnswersError(null);
+  }, []);
+
+  const handleChangeSummaryNote = useCallback((note: string) => {
+    setDraftSummaryNote(note);
+    setAnswersDirty(true);
+    setAnswersError(null);
+  }, []);
+
+  const handleUseRecommended = useCallback(() => {
+    const sidecar = docPayload?.answers?.sidecar;
+    if (!sidecar) return;
+    setDraftAnswers((prev) => {
+      const next = { ...prev };
+      for (const q of sidecar.questions) {
+        if (q.default !== undefined) {
+          next[q.id] = {
+            value: Array.isArray(q.default) ? [...q.default] : q.default,
+            note: prev[q.id]?.note ?? '',
+          };
+        }
+      }
+      return next;
+    });
+    setAnswersDirty(true);
+    setAnswersError(null);
+  }, [docPayload]);
+
+  const handleReloadLatestAnswers = useCallback(() => {
+    unsavedDraftsRef.current.delete(activeDocPath);
+    if (answersConflict) {
+      hydrateDraftFromSidecar(answersConflict);
+      docCacheRef.current.delete(activeDocPath);
+      loadIndexData(true);
+      return;
+    }
+    const sidecar = docPayload?.answers?.sidecar;
+    if (sidecar) {
+      hydrateDraftFromSidecar(sidecar);
+    }
+  }, [activeDocPath, answersConflict, docPayload, hydrateDraftFromSidecar, loadIndexData]);
+
+  const handleSaveAnswers = useCallback(
+    async (action: 'draft' | 'submit', forceOverwrite = false) => {
+      const ansData = docPayload?.answers;
+      if (!docPayload || !ansData) return;
+      setAnswersSaving(true);
+      setAnswersError(null);
+      ownSaveInFlightRef.current = true;
+
+      const expectedRevision = forceOverwrite
+        ? answersConflict?.revision ?? ansData.sidecar.revision
+        : answersBaseRevisionRef.current ?? ansData.sidecar.revision;
+
+      try {
+        const res = await saveAnswers({
+          path: docPayload.path,
+          action,
+          expectedRevision,
+          answers: draftAnswers,
+          summaryNote: draftSummaryNote,
+        });
+
+        if (res.ok) {
+          lastOwnSavedRef.current = { docPath: docPayload.path, revision: res.sidecar.revision };
+          unsavedDraftsRef.current.delete(docPayload.path);
+          const nextAnswers = res.answers ?? {
+            ...ansData,
+            sidecar: res.sidecar,
+            summary: res.summary ?? ansData.summary,
+          };
+          const nextPayload: RenderedDocPayload = {
+            ...docPayload,
+            doc: {
+              ...docPayload.doc,
+              answersSummary: nextAnswers.summary,
+            },
+            answers: nextAnswers,
+          };
+          docCacheRef.current.set(docPayload.path, nextPayload);
+          setDocPayload(nextPayload);
+          setIndex((prev) => {
+            if (!prev || !prev.docs[docPayload.path]) return prev;
+            return {
+              ...prev,
+              docs: {
+                ...prev.docs,
+                [docPayload.path]: {
+                  ...prev.docs[docPayload.path],
+                  answersSummary: nextAnswers.summary,
+                },
+              },
+            };
+          });
+          hydrateDraftFromSidecar(res.sidecar, action === 'draft');
+          showToast(action === 'submit' ? 'Answers submitted.' : 'Draft saved.');
+          return;
+        }
+
+        if (res.status === 409 && res.latest) {
+          setAnswersConflict(res.latest);
+          setAnswersError(res.error);
+          return;
+        }
+
+        setAnswersError(res.error);
+      } finally {
+        ownSaveInFlightRef.current = false;
+        setAnswersSaving(false);
+      }
+    },
+    [
+      answersConflict,
+      docPayload,
+      draftAnswers,
+      draftSummaryNote,
+      hydrateDraftFromSidecar,
+      showToast,
+    ],
+  );
 
   // Global keyboard shortcuts (Cmd/Ctrl+K, Escape, Alt+Left / Alt+Right)
   useEffect(() => {
@@ -1004,6 +1272,37 @@ export function App() {
 
   const activeDoc = activeDocPath ? index.docs[activeDocPath] ?? null : null;
   const diagTotal = index.diagnostics.danglingKeys.length;
+  const activeAnswersProps: Omit<AnswersPanelProps, 'compact'> | null =
+    docPayload?.answers && docPayload.path === activeDocPath
+      ? {
+          docPath: docPayload.path,
+          data: docPayload.answers,
+          draftAnswers,
+          draftSummaryNote,
+          dirty: answersDirty,
+          editing: answersEditing,
+          saving: answersSaving,
+          error: answersError,
+          conflictLatest: answersConflict,
+          onChangeAnswer: handleChangeAnswer,
+          onChangeNote: handleChangeAnswerNote,
+          onChangeSummaryNote: handleChangeSummaryNote,
+          onUseRecommended: handleUseRecommended,
+          onSave: handleSaveAnswers,
+          onSetEditing: setAnswersEditing,
+          onReloadLatest: handleReloadLatestAnswers,
+          onJumpToAnchor: (anchor) =>
+            commitNavigation(
+              { mode: 'doc', docPath: activeDocPath, anchor, raw: false },
+              { forceScroll: true },
+            ),
+          onHoverEntity: handleHoverEntity,
+          onHoverLeave: handleHoverLeave,
+          onClickEntity: (k, ev) => handleReferenceClick(k, ev),
+          onNavigateDoc: navigateToDoc,
+          onOpenDocInNewTab: openDocInNewTab,
+        }
+      : null;
 
   return (
     <div class="app-shell">
@@ -1161,6 +1460,11 @@ export function App() {
               onInspectEntity={(k, opts) => inspectEntity(k, opts)}
               onNavigateDoc={navigateToDoc}
               onOpenDocInNewTab={openDocInNewTab}
+              answersProps={activeAnswersProps}
+              onOpenQuestionsPane={() => {
+                setShowRight(true);
+                setRightTab('questions');
+              }}
             />
           )}
 
@@ -1221,6 +1525,7 @@ export function App() {
               activeTab={rightTab}
               width={rightWidth}
               onTabChange={setRightTab}
+              answersProps={activeAnswersProps}
               onClickEntity={(k, ev, fromKey) => handleReferenceClick(k, ev, { fromKey })}
               onDigInto={(k, fromKey) => inspectEntity(k, { fromKey })}
               onTogglePin={(k) =>

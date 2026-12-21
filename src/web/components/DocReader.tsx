@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { RefdocIndex, RenderedDocPayload } from '../../core/types.js';
 import { isNewTabModifier, type ModifierEventLike } from '../interactions.js';
+import { AnswersPanel, countDraftAnswered, type AnswersPanelProps } from './AnswersPanel.js';
 
 interface DocReaderProps {
   index: RefdocIndex;
@@ -19,6 +20,8 @@ interface DocReaderProps {
   onInspectEntity(entityKey: string, opts?: { pin?: boolean }): void;
   onNavigateDoc(docPath: string, anchor?: string): void;
   onOpenDocInNewTab(docPath: string, anchor?: string): void;
+  answersProps?: Omit<AnswersPanelProps, 'compact'> | null;
+  onOpenQuestionsPane?(): void;
 }
 
 export function DocReader({
@@ -38,6 +41,8 @@ export function DocReader({
   onInspectEntity,
   onNavigateDoc,
   onOpenDocInNewTab,
+  answersProps,
+  onOpenQuestionsPane,
 }: DocReaderProps) {
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [highlightTotal, setHighlightTotal] = useState(0);
@@ -294,6 +299,43 @@ export function DocReader({
           </div>
         </div>
 
+        {answersProps && (
+          <div class={`answers-banner answers-banner-${answersProps.data.sidecar.status}`}>
+            <span class={`qa-status-pill qa-status-${answersProps.data.sidecar.status}`}>
+              {answersProps.data.sidecar.status === 'open'
+                ? 'Questions waiting'
+                : answersProps.data.sidecar.status === 'draft'
+                  ? 'Draft answers'
+                  : answersProps.data.sidecar.status === 'answered'
+                    ? 'Answered'
+                    : 'Consumed'}
+            </span>
+            <span class="answers-banner-text">
+              {countDraftAnswered(answersProps.data, answersProps.draftAnswers)}/
+              {answersProps.data.summary.totalCount} answered
+              {answersProps.dirty ? ' (unsaved)' : ''}
+            </span>
+            <div class="answers-banner-actions">
+              <button
+                type="button"
+                class="mini-btn"
+                onClick={() => {
+                  document
+                    .getElementById('refdoc-answers-panel')
+                    ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
+              >
+                Jump to questions ↓
+              </button>
+              {onOpenQuestionsPane && (
+                <button type="button" class="mini-btn primary" onClick={onOpenQuestionsPane}>
+                  Side panel ◨
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {showRaw ? (
           <pre class="raw-markdown">{docPayload.rawMarkdown}</pre>
         ) : (
@@ -309,6 +351,8 @@ export function DocReader({
             dangerouslySetInnerHTML={{ __html: docPayload.html }}
           />
         )}
+
+        {answersProps && <AnswersPanel {...answersProps} compact={false} />}
       </div>
     </div>
   );

@@ -18,6 +18,11 @@ import { ActiveCategory, autodetectCategories } from './autodetect.js';
 import { MatcherContext, matchInlineCodeToken, matchTokensInText } from './references.js';
 import { renderAstToHtml, renderMarkdownToHtml } from './renderer.js';
 import {
+  isPathWritable,
+  loadAnswersSidecar,
+  renderDocAnswers,
+} from './answers.js';
+import {
   anchorIdForDef,
   inferParentId,
   makeSnippet,
@@ -490,6 +495,7 @@ export function buildIndex(config: ResolvedRefdocConfig): BuildIndexResult {
   // 9. Build DocRecords (definedKeys, referenced, backlinks) and render full HTML for each doc
   const docsRecord: Record<string, DocRecord> = {};
   const renderedDocs: Record<string, RenderedDocPayload> = {};
+  const absPathByRelPath: Record<string, string> = {};
 
   // Precompute which global entities are defined in each doc
   const definedByDoc = new Map<string, Set<string>>();
@@ -542,6 +548,27 @@ export function buildIndex(config: ResolvedRefdocConfig): BuildIndexResult {
       (a, b) => naturalCompare(a.fromDocPath, b.fromDocPath) || a.line - b.line,
     );
 
+    absPathByRelPath[doc.file.relPath] = doc.file.absPath;
+
+    const sidecar = config.answers.enabled ? loadAnswersSidecar(doc.file.absPath) : null;
+    const renderedAnswers = sidecar
+      ? renderDocAnswers(
+          sidecar,
+          isPathWritable(
+            doc.file.relPath,
+            config.answers.writablePaths,
+            doc.file.absPath,
+            config.configDir,
+          ),
+          {
+            docPath: doc.file.relPath,
+            ctx: matcherCtx,
+            danglingKeys: danglingSet,
+            indexedDocs: indexedDocSet,
+          },
+        )
+      : undefined;
+
     const docRecord: DocRecord = {
       path: doc.file.relPath,
       rootName: doc.file.rootName,
@@ -554,6 +581,7 @@ export function buildIndex(config: ResolvedRefdocConfig): BuildIndexResult {
       wordCount: doc.wordCount,
       lineCount: doc.lineCount,
       mtimeMs: doc.file.mtimeMs,
+      ...(renderedAnswers ? { answersSummary: renderedAnswers.summary } : {}),
     };
     docsRecord[doc.file.relPath] = docRecord;
 
@@ -571,6 +599,7 @@ export function buildIndex(config: ResolvedRefdocConfig): BuildIndexResult {
       html,
       rawMarkdown: doc.file.content,
       doc: docRecord,
+      ...(renderedAnswers ? { answers: renderedAnswers } : {}),
     };
   }
 
@@ -657,5 +686,6 @@ export function buildIndex(config: ResolvedRefdocConfig): BuildIndexResult {
       },
     },
     renderedDocs,
+    absPathByRelPath,
   };
 }

@@ -25,6 +25,94 @@ export interface AutodetectConfig {
   localIds?: boolean;
 }
 
+export type QuestionType = 'yesno' | 'choice' | 'multi';
+export type AnswerStatus = 'open' | 'draft' | 'answered' | 'consumed';
+
+export interface QuestionOption {
+  value: string;
+  label: string;
+  detail?: string;
+  recommended?: boolean;
+}
+
+export interface QuestionItem {
+  id: string;
+  prompt: string;
+  context?: string;
+  type: QuestionType;
+  required?: boolean;
+  anchor?: string;
+  default?: string | string[];
+  options: QuestionOption[];
+}
+
+export interface QuestionAnswer {
+  value: string | string[] | null;
+  note: string;
+  answeredAt?: string;
+}
+
+export interface AnswersSidecar {
+  version: 1;
+  doc: string;
+  title: string;
+  status: AnswerStatus;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  submittedAt: string | null;
+  consumedAt: string | null;
+  consumedBy: string | null;
+  summaryNote: string;
+  questions: QuestionItem[];
+  answers: Record<string, QuestionAnswer>;
+}
+
+export interface DocAnswersSummary {
+  status: AnswerStatus;
+  revision: number;
+  totalCount: number;
+  requiredCount: number;
+  answeredCount: number;
+  requiredAnsweredCount: number;
+  submittedAt: string | null;
+  consumedAt: string | null;
+  consumedBy: string | null;
+}
+
+export interface RenderedQuestionOption extends QuestionOption {
+  labelHtml: string;
+  detailHtml?: string;
+}
+
+export interface RenderedQuestionItem extends Omit<QuestionItem, 'options'> {
+  promptHtml: string;
+  contextHtml?: string;
+  options: RenderedQuestionOption[];
+}
+
+export interface RenderedDocAnswers {
+  sidecar: AnswersSidecar;
+  renderedQuestions: RenderedQuestionItem[];
+  summary: DocAnswersSummary;
+  writable: boolean;
+}
+
+export interface AnswersConfig {
+  /** Discover and display sibling `.answers.json` sidecars (default true). */
+  enabled?: boolean;
+  /** Path prefixes where browser write-back (`POST /api/answers`) is permitted (default [] = read-only). */
+  writablePaths?: string[];
+}
+
+export interface AnswerUpdateRequest {
+  path: string;
+  action: 'draft' | 'submit';
+  expectedRevision?: number;
+  answers?: Record<string, { value: string | string[] | null; note?: string }>;
+  summaryNote?: string;
+}
+
 export interface RefdocConfig {
   /** Root files or directories to index. */
   roots?: string[];
@@ -40,16 +128,23 @@ export interface RefdocConfig {
   categories?: CustomCategoryConfig[];
   /** Optional site title shown in the UI header. */
   title?: string;
+  /** Optional sidecar Q&A configuration. */
+  answers?: AnswersConfig;
 }
 
 export interface ResolvedRefdocConfig {
   roots: string[];
+  configDir: string;
   ignore: string[];
   autodetect: Required<AutodetectConfig>;
   excludeIds: Set<string>;
   authorityPaths: string[];
   categories: CustomCategoryConfig[];
   title: string;
+  answers: {
+    enabled: boolean;
+    writablePaths: string[];
+  };
 }
 
 export interface ScannedFile {
@@ -178,6 +273,7 @@ export interface DocRecord {
   wordCount: number;
   lineCount: number;
   mtimeMs: number;
+  answersSummary?: DocAnswersSummary;
 }
 
 export interface DiagnosticsSummary {
@@ -213,9 +309,12 @@ export interface RenderedDocPayload {
   html: string;
   rawMarkdown: string;
   doc: DocRecord;
+  answers?: RenderedDocAnswers;
 }
 
 export interface BuildIndexResult {
   index: RefdocIndex;
   renderedDocs: Record<string, RenderedDocPayload>;
+  /** Server-only map of doc relPath -> absolute filesystem path (never exposed in index JSON). */
+  absPathByRelPath: Record<string, string>;
 }

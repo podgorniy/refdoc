@@ -107,6 +107,13 @@ export function resolveConfig(
       ...fileConfig.autodetect,
       ...options.overrides?.autodetect,
     },
+    answers: {
+      enabled: options.overrides?.answers?.enabled ?? fileConfig.answers?.enabled ?? true,
+      writablePaths: [
+        ...(fileConfig.answers?.writablePaths ?? []),
+        ...(options.overrides?.answers?.writablePaths ?? []),
+      ],
+    },
   };
 
   let roots: string[];
@@ -132,6 +139,7 @@ export function resolveConfig(
 
   return {
     roots,
+    configDir,
     ignore: [...DEFAULT_IGNORES, ...(merged.ignore ?? [])],
     autodetect: {
       dashed: merged.autodetect?.dashed ?? true,
@@ -145,6 +153,10 @@ export function resolveConfig(
     authorityPaths: merged.authorityPaths ?? [],
     categories,
     title: merged.title ?? defaultTitle,
+    answers: {
+      enabled: merged.answers?.enabled ?? true,
+      writablePaths: [...new Set((merged.answers?.writablePaths ?? []).filter(Boolean))],
+    },
   };
 }
 

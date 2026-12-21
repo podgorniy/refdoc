@@ -72,6 +72,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [tab, setTab] = useState<'files' | 'ids'>('files');
   const [fileFilter, setFileFilter] = useState('');
+  const [onlyQa, setOnlyQa] = useState(false);
   const [idFilter, setIdFilter] = useState('');
   const [idSort, setIdSort] = useState<'id' | 'refs' | 'dangling'>('id');
   const [showLocal, setShowLocal] = useState(false);
@@ -85,14 +86,27 @@ export function Sidebar({
     return map;
   }, [index.categories]);
 
+  const qaDocStats = useMemo(() => {
+    let total = 0;
+    let pending = 0;
+    for (const p of index.docOrder) {
+      const s = index.docs[p]?.answersSummary;
+      if (!s) continue;
+      total++;
+      if (s.status === 'open' || s.status === 'draft') pending++;
+    }
+    return { total, pending };
+  }, [index.docOrder, index.docs]);
+
   const filteredDocs = useMemo(() => {
     const q = fileFilter.trim().toLowerCase();
-    if (!q) return index.docOrder;
     return index.docOrder.filter((p) => {
       const d = index.docs[p];
+      if (onlyQa && !d?.answersSummary) return false;
+      if (!q) return true;
       return p.toLowerCase().includes(q) || (d?.title.toLowerCase().includes(q) ?? false);
     });
-  }, [index.docOrder, index.docs, fileFilter]);
+  }, [index.docOrder, index.docs, fileFilter, onlyQa]);
 
   const fileTree = useMemo(() => buildFileTree(filteredDocs), [filteredDocs]);
 
@@ -167,7 +181,7 @@ export function Sidebar({
   const renderTree = (nodes: TreeNode[]) => {
     return nodes.map((node) => {
       if (node.isDir) {
-        const collapsed = !fileFilter && collapsedFolders.has(node.fullPath);
+        const collapsed = !fileFilter && !onlyQa && collapsedFolders.has(node.fullPath);
         return (
           <div key={node.fullPath}>
             <button
@@ -205,6 +219,16 @@ export function Sidebar({
           title={`${node.fullPath}\n${doc?.title ?? ''}`}
         >
           <span class="tree-file-name">{node.name}</span>
+          {doc?.answersSummary && (
+            <span
+              class={`tree-qa-badge tree-qa-${doc.answersSummary.status}`}
+              title={`Q&A: ${doc.answersSummary.status} (${doc.answersSummary.answeredCount}/${doc.answersSummary.totalCount})`}
+            >
+              {doc.answersSummary.status === 'open' || doc.answersSummary.status === 'draft'
+                ? `${doc.answersSummary.totalCount}?`
+                : '✓'}
+            </span>
+          )}
           {doc && (doc.definedKeys.length > 0 || doc.referenced.length > 0) && (
             <span class="tree-counts" title="Defined / Referenced IDs">
               {doc.definedKeys.length > 0 ? `${doc.definedKeys.length}d` : ''}
@@ -358,6 +382,16 @@ export function Sidebar({
               value={fileFilter}
               onInput={(e) => setFileFilter((e.target as HTMLInputElement).value)}
             />
+            {qaDocStats.total > 0 && (
+              <button
+                type="button"
+                class={`mini-btn ${onlyQa ? 'primary' : ''}`}
+                onClick={() => setOnlyQa((v) => !v)}
+                title="Show only documents with Q&A sidecars"
+              >
+                Q&A {qaDocStats.pending > 0 ? `(${qaDocStats.pending})` : `(${qaDocStats.total})`}
+              </button>
+            )}
           </div>
           <div class="panel-scroll">
             {fileTree.length > 0 ? (
